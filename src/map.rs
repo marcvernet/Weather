@@ -3,14 +3,16 @@
 // Apple Weather's "Precipitation Now" card. Open-Meteo's minutely_15 grid
 // (≈2 km over Europe) is fetched around the city, rasterised into one
 // transparent layer per 15-minute step, and looped with a play button.
+// The view zooms (wheel / pinch / double-click, 8–72 km across) and pans
+// (drag); zooming out swaps in a coarser, wider data tier fetched on demand.
 // Coastlines come from a Natural Earth extract bundled as a resource,
-// pre-simplified at several zoom levels so panning-style zoom stays smooth.
+// pre-simplified at several zoom levels so zooming and panning stay smooth.
 // ---------------------------------------------------------------------------
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::cairo::{Format, ImageSurface};
@@ -25,7 +27,7 @@ use serde::Deserialize;
 type Ring = Vec<[f64; 2]>;
 
 /// Zoom levels in degrees of latitude visible, pre-simplified to matching
-/// tolerances so a 60 km view draws a crisp coast and a 900 km view stays
+/// tolerances so a 30 km view draws a crisp coast and a 900 km view stays
 /// cheap. Computed lazily once per process.
 const ZOOM_KM: [f64; 5] = [30.0, 60.0, 120.0, 300.0, 900.0];
 const ZOOM_TOL: [f64; 5] = [0.004, 0.008, 0.016, 0.035, 0.07];
@@ -176,8 +178,8 @@ fn simplify(ring: &[[f64; 2]], tol: f64) -> Ring {
 // Radar data (Open-Meteo minutely grid)
 // ---------------------------------------------------------------------------
 
-/// One fetched grid: 13 frames × rows × cols of 15-minute precipitation and
-/// the matching screen temperature (rain vs snow colouring).
+/// One fetched grid: up to 13 frames × rows × cols of 15-minute precipitation
+/// and the matching screen temperature (rain vs snow colouring).
 #[derive(Debug, Clone)]
 pub struct RadarGrid {
     pub times: Vec<String>,
@@ -188,6 +190,40 @@ pub struct RadarGrid {
     /// Same shape, °C.
     pub temps: Vec<Vec<f64>>,
 }
+
+/// Data tiers: fine for street-scale views, coarse for regional ones.
+/// Both are single multi-location requests (81 and 169 lattice points).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Fine,
+    Coarse,
+}
+
+impl Tier {
+    fn dims(self) -> (i32, f64) {
+        match self {
+            Tier::Fine => (9, 0.015),
+            Tier::Coarse => (13, 0.05),
+        }
+    }
+    /// How far the view centre may drift from a cached tier's centre before
+    /// the rain layer would visibly run out of data and a refetch is due.
+    fn drift_limit(self) -> f64 {
+        match self {
+            Tier::Fine => 0.05,
+            Tier::Coarse => 0.15,
+        }
+    }
+}
+
+/// A fetched tier plus when and where it was fetched, for staleness checks.
+struct Cached {
+    grid: RadarGrid,
+    center: (f64, f64),
+    at: Instant,
+}
+
+const DATA_TTL: Duration = Duration::from_secs(9 * 60);
 
 #[derive(Deserialize)]
 struct LocResp {
@@ -211,20 +247,15 @@ struct Minutely {
     temperature_2m: Vec<Option<f64>>,
 }
 
-pub fn fetch_radar(lat: f64, lon: f64) -> Result<RadarGrid, String> {
-    // Open-Meteo's forecast API answers one coordinate pair per request —
-    // unless the pairs are comma-separated, in which case it returns an
-    // array of per-location forecasts in one round trip. A 9×9 lattice at
-    // 0.015° (≈1.6 km) spacing covers ±6.7 km around the city, which is
-    // plenty for a card-sized map of the next three hours.
-    const N: i32 = 9;
-    const STEP: f64 = 0.015;
-    let grid_lats: Vec<f64> =
-        (0..N).map(|i| lat + (i - N / 2) as f64 * STEP).collect();
-    let grid_lons: Vec<f64> =
-        (0..N).map(|i| lon + (i - N / 2) as f64 * STEP).collect();
+/// Fetch an `n × n` precipitation lattice centred on (lat, lon) with the
+/// given degree spacing in one multi-location round trip. Two tiers are
+/// used: fine 9×9 @ 0.015° (±6 km) and, once the user zooms out, coarse
+/// 13×13 @ 0.05° (±30 km).
+pub fn fetch_radar(lat: f64, lon: f64, n: i32, step: f64) -> Result<RadarGrid, String> {
+    let grid_lats: Vec<f64> = (0..n).map(|i| lat + (i - n / 2) as f64 * step).collect();
+    let grid_lons: Vec<f64> = (0..n).map(|i| lon + (i - n / 2) as f64 * step).collect();
     // Comma-separated pairs zip (lat_i, lon_i), so enumerate the lattice
-    // row-major explicitly — 81 distinct pairs, not 9 zipped ones.
+    // row-major explicitly — 169 distinct pairs, not 13 zipped ones.
     let pairs: Vec<(f64, f64)> = grid_lats
         .iter()
         .flat_map(|la| grid_lons.iter().map(move |lo| (*la, *lo)))
@@ -247,7 +278,7 @@ pub fn fetch_radar(lat: f64, lon: f64) -> Result<RadarGrid, String> {
     );
     let resp = crate::api::agent().get(&url).call().map_err(|e| e.to_string())?;
     let locs: Vec<LocResp> = resp.into_json().map_err(|e| e.to_string())?;
-    if locs.len() < (N * N) as usize / 2 {
+    if locs.len() < (n * n) as usize / 2 {
         return Err("radar grid incomplete".into());
     }
     let times: Vec<String> = locs
@@ -292,7 +323,8 @@ fn sample(g: &RadarGrid, frame: usize, lat: f64, lon: f64) -> Option<(f64, f64)>
     let r1 = *g.lats.last()?;
     let c0 = *g.lons.first()?;
     let c1 = *g.lons.last()?;
-    if lat < r0 - 0.004 || lat > r1 + 0.004 || lon < c0 - 0.004 || lon > c1 + 0.004 {
+    let pad = ((r1 - r0) / (g.lats.len().max(2) - 1) as f64 * 0.3).max(0.004);
+    if lat < r0 - pad || lat > r1 + pad || lon < c0 - pad || lon > c1 + pad {
         return None;
     }
     let nr = g.lats.len();
@@ -371,15 +403,48 @@ fn precip_rgba(mm_h: f64, temp_c: f64) -> (f64, f64, f64, f64) {
 // The widget
 // ---------------------------------------------------------------------------
 
+/// View geometry limits: ~9 km to ~72 km across.
+const MIN_SPAN: f64 = 0.08;
+const MAX_SPAN: f64 = 0.65;
+/// The map never wanders more than this many degrees from the city.
+const PAN_LIMIT: f64 = 0.45;
+/// Above this visible span the coarse tier takes over (its 0.05° cells are
+/// about the size of a pixel anyway at that scale).
+const TIER_SWITCH: f64 = 0.24;
+
+fn tier_for_span(span: f64) -> Tier {
+    if span > TIER_SWITCH {
+        Tier::Coarse
+    } else {
+        Tier::Fine
+    }
+}
+
+fn zoom_step(span: f64, dy: f64) -> f64 {
+    (span * (dy * 0.18).exp()).clamp(MIN_SPAN, MAX_SPAN)
+}
+
 struct MapState {
     place: String,
     city_lat: f64,
     city_lon: f64,
-    grid: Option<RadarGrid>,
+    center_lat: f64,
+    center_lon: f64,
+    lat_span: f64,
+    fine: Option<Cached>,
+    coarse: Option<Cached>,
+    fetching_fine: bool,
+    fetching_coarse: bool,
     failed: bool,
     frames: Vec<ImageSurface>,
-    base: Option<ImageSurface>,
-    lat_span: f64,
+    /// Geographic rectangle the frames were rasterised for, its tier, and
+    /// the data generation at that moment. Frames are painted through this
+    /// mapping, so panning/zooming within it costs a cairo transform only.
+    rv: Option<View>,
+    rv_tier: Option<Tier>,
+    rv_gen: u32,
+    gen: u32,
+    panning: bool,
     playhead: f64,
     playing: bool,
     frame_cb: Option<Rc<dyn Fn(usize)>>,
@@ -404,11 +469,20 @@ impl RainMap {
                 place: place.to_string(),
                 city_lat: lat,
                 city_lon: lon,
-                grid: None,
+                center_lat: lat,
+                center_lon: lon,
+                lat_span: 0.15,
+                fine: None,
+                coarse: None,
+                fetching_fine: false,
+                fetching_coarse: false,
                 failed: false,
                 frames: Vec::new(),
-                base: None,
-                lat_span: 0.15,
+                rv: None,
+                rv_tier: None,
+                rv_gen: 0,
+                gen: 0,
+                panning: false,
                 playhead: 0.0,
                 playing: false,
                 frame_cb: None,
@@ -417,7 +491,7 @@ impl RainMap {
             tick: Rc::new(RefCell::new(None)),
         };
         this.area.set_size_request(-1, 260);
-        this.area.set_cursor(gtk::gdk::Cursor::from_name("pointer", None).as_ref());
+        this.area.set_cursor(gtk::gdk::Cursor::from_name("grab", None).as_ref());
         let st = Rc::clone(&this.state);
         this.area.set_draw_func(move |_a, cr, w, h| {
             draw(&st, cr, w as f64, h as f64);
@@ -425,22 +499,231 @@ impl RainMap {
         // Stop the clock when the dialog goes away so no timer outlives it.
         let this_c = this.clone();
         this.area.connect_unmap(move |_| this_c.set_playing(false));
-        // Click anywhere toggles playback — the pill button mirrors it.
+
+        // --- Drag to pan -------------------------------------------------
+        let drag = gtk::GestureDrag::new();
+        let st = Rc::clone(&this.state);
+        let area = this.area.clone();
+        let start = Rc::new(Cell::new((0.0f64, 0.0f64)));
+        let moved = Rc::new(Cell::new(false));
+        let moved_b = Rc::clone(&moved);
+        let start_u = Rc::clone(&start);
+        drag.connect_drag_begin(move |_, _, _| {
+            moved_b.set(false);
+            let s = st.borrow();
+            start.set((s.center_lat, s.center_lon));
+        });
+        let st = Rc::clone(&this.state);
+        let area_u = area.clone();
+        let moved_u = Rc::clone(&moved);
+        drag.connect_drag_update(move |_, ox, oy| {
+            if ox.hypot(oy) > 4.0 {
+                moved_u.set(true);
+            }
+            let (w, h) = (area_u.width().max(1) as f64, area_u.height().max(1) as f64);
+            let (s_lat, s_lon) = start_u.get();
+            let mut s = st.borrow_mut();
+            // Content follows the finger: drag right → view slides west.
+            let lon_span = RainMap::lon_span_of(&s, w, h);
+            s.center_lat = (s_lat + oy / h * s.lat_span).clamp(
+                s.city_lat - PAN_LIMIT,
+                s.city_lat + PAN_LIMIT,
+            );
+            s.center_lon = (s_lon - ox / w * lon_span).clamp(
+                s.city_lon - PAN_LIMIT,
+                s.city_lon + PAN_LIMIT,
+            );
+            s.panning = true;
+            drop(s);
+            area_u.queue_draw();
+        });
+        let st_e = Rc::clone(&this.state);
+        let this_e = this.clone();
+        let area_e = area.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            st_e.borrow_mut().panning = false;
+            let tier = tier_for_span(st_e.borrow().lat_span);
+            this_e.ensure_tier(tier);
+            area_e.queue_draw();
+        });
+        this.area.add_controller(drag);
+
+        // --- Click: play/pause; double-click: zoom in ---------------------
         let click = gtk::GestureClick::new();
         let this_c = this.clone();
-        click.connect_released(move |_, _, _, _| this_c.set_playing(!this_c.is_playing()));
+        let moved_c = Rc::clone(&moved);
+        let st_c = Rc::clone(&this.state);
+        let area_c = this.area.clone();
+        click.connect_released(move |_, n_press, _, _| {
+            if moved_c.get() {
+                return; // a pan, not a tap
+            }
+            if n_press == 1 {
+                this_c.set_playing(!this_c.is_playing());
+            } else if n_press == 2 {
+                let span = {
+                    let s = st_c.borrow();
+                    zoom_step(s.lat_span, -1.2)
+                };
+                this_c.set_span(span);
+                area_c.queue_draw();
+            }
+        });
         this.area.add_controller(click);
+
+        // --- Mouse wheel / two-finger scroll: zoom ------------------------
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let st_s = Rc::clone(&this.state);
+        let this_s = this.clone();
+        let area_s = this.area.clone();
+        let pinching = Rc::new(Cell::new(false));
+        let pinching_s = Rc::clone(&pinching);
+        scroll.connect_scroll(move |_c, _dx, dy| {
+            // While a pinch gesture is active GTK also emits smooth scroll
+            // events for it; the zoom gesture handles those, not us.
+            if pinching_s.get() || dy.abs() < 0.02 {
+                return glib::Propagation::Proceed;
+            }
+            let span = {
+                let s = st_s.borrow();
+                zoom_step(s.lat_span, dy)
+            };
+            this_s.set_span(span);
+            area_s.queue_draw();
+            glib::Propagation::Stop
+        });
+        this.area.add_controller(scroll);
+
+        // --- Pinch: zoom ---------------------------------------------------
+        let pinch = gtk::GestureZoom::new();
+        let zbase = Rc::new(Cell::new(0.15f64));
+        let st_z = Rc::clone(&this.state);
+        let zbase_b = Rc::clone(&zbase);
+        let pinching_b = Rc::clone(&pinching);
+        pinch.connect_begin(move |_, _| {
+            pinching_b.set(true);
+            zbase_b.set(st_z.borrow().lat_span);
+        });
+        let this_z = this.clone();
+        let area_z = this.area.clone();
+        let zbase_c = Rc::clone(&zbase);
+        pinch.connect_scale_changed(move |_, scale| {
+            let span = (zbase_c.get() / scale.max(0.05)).clamp(MIN_SPAN, MAX_SPAN);
+            this_z.set_span(span);
+            area_z.queue_draw();
+        });
+        let pinching_f = Rc::clone(&pinching);
+        let st_z4 = Rc::clone(&this.state);
+        let this_z3 = this.clone();
+        let end_pinch = move |_: &gtk::GestureZoom, _: Option<&gtk::gdk::EventSequence>| {
+            pinching_f.set(false);
+            let tier = tier_for_span(st_z4.borrow().lat_span);
+            this_z3.ensure_tier(tier);
+        };
+        pinch.connect_cancel(end_pinch.clone());
+        pinch.connect_end(end_pinch);
+        this.area.add_controller(pinch);
+
+        // Kick off the fine tier around the city.
+        this.ensure_tier(Tier::Fine);
         this
     }
 
-    /// Called from the main thread once fetch_radar resolves.
-    pub fn set_data(&self, grid: RadarGrid) {
-        let mut s = self.state.borrow_mut();
-        s.frames = (0..grid.precip.len()).map(|i| render_frame(&grid, &s, i)).collect();
-        s.grid = Some(grid);
-        s.base = None; // rebuilt at current size on next draw
-        s.playhead = 0.0;
-        drop(s);
+    /// Current view's longitude span, mirroring `view_for` for gesture maths.
+    fn lon_span_of(s: &MapState, w: f64, h: f64) -> f64 {
+        let cos = (s.city_lat * PI / 180.0).cos().clamp(0.35, 1.0);
+        (s.lat_span * (w / h.max(1.0)) / cos).min(9.0)
+    }
+
+    fn set_span(&self, span: f64) {
+        let span = span.clamp(MIN_SPAN, MAX_SPAN);
+        {
+            let mut s = self.state.borrow_mut();
+            if (s.lat_span - span).abs() < 1e-6 {
+                return;
+            }
+            s.lat_span = span;
+        }
+        self.ensure_tier(tier_for_span(span));
+    }
+
+    /// Fetch `tier` unless it is cached, fresh, and near the current centre.
+    fn ensure_tier(&self, tier: Tier) {
+        let (n, step) = tier.dims();
+        let (clat, clon, go) = {
+            let s = self.state.borrow();
+            let cached = match tier {
+                Tier::Fine => &s.fine,
+                Tier::Coarse => &s.coarse,
+            };
+            let cached_ok = cached.as_ref().is_some_and(|c| {
+                c.at.elapsed() < DATA_TTL
+                    && (c.center.0 - s.center_lat).abs() < tier.drift_limit()
+                    && (c.center.1 - s.center_lon).abs() < tier.drift_limit()
+            });
+            let fetching = match tier {
+                Tier::Fine => s.fetching_fine,
+                Tier::Coarse => s.fetching_coarse,
+            };
+            if cached_ok || fetching {
+                (0.0, 0.0, false)
+            } else {
+                (s.center_lat, s.center_lon, true)
+            }
+        };
+        if !go {
+            return;
+        }
+        {
+            let mut s = self.state.borrow_mut();
+            match tier {
+                Tier::Fine => s.fetching_fine = true,
+                Tier::Coarse => s.fetching_coarse = true,
+            }
+        }
+        let me = self.clone();
+        crate::window::spawn_task(
+            move || fetch_radar(clat, clon, n, step),
+            move |res| {
+                {
+                    let mut s = me.state.borrow_mut();
+                    match tier {
+                        Tier::Fine => s.fetching_fine = false,
+                        Tier::Coarse => s.fetching_coarse = false,
+                    }
+                }
+                match res {
+                    Ok(grid) => me.set_tier(tier, grid, (clat, clon)),
+                    Err(_) => {
+                        // Only shout when there is nothing to show at all.
+                        let s = me.state.borrow();
+                        if s.fine.is_none() && s.coarse.is_none() {
+                            drop(s);
+                            me.set_failed();
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    /// Called from the main thread when a tier's fetch resolves.
+    fn set_tier(&self, tier: Tier, grid: RadarGrid, center: (f64, f64)) {
+        {
+            let mut s = self.state.borrow_mut();
+            let cached = Cached {
+                grid,
+                center,
+                at: Instant::now(),
+            };
+            match tier {
+                Tier::Fine => s.fine = Some(cached),
+                Tier::Coarse => s.coarse = Some(cached),
+            }
+            s.failed = false;
+            s.gen += 1;
+            s.rv = None; // force a frame rebuild on the next draw
+        }
         self.area.queue_draw();
     }
 
@@ -510,7 +793,8 @@ impl RainMap {
     /// "Now" / "08:45" for frame `i`, empty when the grid is missing.
     pub fn time_label(&self, i: usize) -> String {
         let s = self.state.borrow();
-        match &s.grid {
+        let tier = tier_for_span(s.lat_span);
+        match grid_for(&s, tier) {
             Some(g) => {
                 if i == 0 {
                     "Now".to_string()
@@ -536,6 +820,7 @@ impl RainMap {
 // Painting
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct View {
     lat0: f64, // south
     lon0: f64, // west
@@ -543,16 +828,41 @@ struct View {
     lon_span: f64,
 }
 
-fn view_for(s: &MapState, w: f64, h: f64) -> View {
-    let lat_span = s.lat_span.max(0.08);
+impl View {
+    fn contains(&self, o: &View) -> bool {
+        self.lat0 <= o.lat0 + 1e-9
+            && self.lat0 + self.lat_span >= o.lat0 + o.lat_span - 1e-9
+            && self.lon0 <= o.lon0 + 1e-9
+            && self.lon0 + self.lon_span >= o.lon0 + o.lon_span - 1e-9
+    }
+}
+
+fn view_with(s: &MapState, w: f64, h: f64, lat_span: f64) -> View {
     let cos = (s.city_lat * PI / 180.0).cos().clamp(0.35, 1.0);
     let lon_span = (lat_span * (w / h.max(1.0)) / cos).min(9.0);
     View {
-        lat0: s.city_lat - lat_span / 2.0,
-        lon0: s.city_lon - lon_span / 2.0,
+        lat0: s.center_lat - lat_span / 2.0,
+        lon0: s.center_lon - lon_span / 2.0,
         lat_span,
         lon_span,
     }
+}
+
+fn view_for(s: &MapState, w: f64, h: f64) -> View {
+    view_with(s, w, h, s.lat_span.clamp(MIN_SPAN, MAX_SPAN))
+}
+
+/// The grid backing the active tier, falling back to the other tier while a
+/// fetch is in flight so the map never goes blank mid-gesture.
+fn grid_for(s: &MapState, tier: Tier) -> Option<&RadarGrid> {
+    let first = match tier {
+        Tier::Fine => s.fine.as_ref().map(|c| &c.grid),
+        Tier::Coarse => s.coarse.as_ref().map(|c| &c.grid),
+    };
+    first.or_else(|| match tier {
+        Tier::Fine => s.coarse.as_ref().map(|c| &c.grid),
+        Tier::Coarse => s.fine.as_ref().map(|c| &c.grid),
+    })
 }
 
 fn px(v: &View, w: f64, h: f64, lat: f64, lon: f64) -> (f64, f64) {
@@ -563,8 +873,9 @@ fn px(v: &View, w: f64, h: f64, lat: f64, lon: f64) -> (f64, f64) {
 }
 
 fn draw(st: &Rc<RefCell<MapState>>, cr: &gtk::cairo::Context, w: f64, h: f64) {
-    let s = st.borrow();
+    let mut s = st.borrow_mut();
     let v = view_for(&s, w, h);
+    let tier = tier_for_span(s.lat_span);
 
     // Everything is painted inside a rounded mask so the map sits in the
     // dialog like a card, not a photo splashed to the edges.
@@ -579,7 +890,7 @@ fn draw(st: &Rc<RefCell<MapState>>, cr: &gtk::cairo::Context, w: f64, h: f64) {
     cr.rectangle(0.0, 0.0, w, h * 0.45);
     let _ = cr.fill();
 
-    if s.grid.is_none() {
+    if grid_for(&s, tier).is_none() {
         if s.failed {
             label(cr, w / 2.0, h / 2.0, "Radar unavailable", 12.0, 1.0, true);
         } else {
@@ -588,55 +899,95 @@ fn draw(st: &Rc<RefCell<MapState>>, cr: &gtk::cairo::Context, w: f64, h: f64) {
         return;
     }
 
-    // Base layer (coastlines) is cached per size — building a 3 000-point
-    // path every frame would be silly when only the rain moves.
-    let bw = w as i32;
-    let bh = h as i32;
-    let base_cached = s.base.as_ref().filter(|b| b.width() == bw && b.height() == bh);
-    let base_owned;
-    let base = match base_cached {
-        Some(b) => b,
-        None => {
-            base_owned = render_base(&v, w, h);
-            base_owned.as_ref()
-        }
-    };
-    let _ = cr.set_source_surface(base, 0.0, 0.0);
-    let _ = cr.paint();
+    // Coastlines are cheap enough to redraw inline (bbox-culled), so panning
+    // slides them smoothly with zero cache invalidation.
+    draw_coast(cr, &v, w, h);
 
-    // Rain frames: crossfade the two nearest frames around the playhead.
-    let n = s.frames.len();
-    if n > 0 {
-        let (i0, i1) = (
-            (s.playhead as usize).min(n - 1),
-            ((s.playhead as usize) + 1).min(n - 1),
-        );
-        let frac = s.playhead - s.playhead.floor();
-        for (idx, alpha) in [(i0, 1.0 - frac), (i1, frac)] {
-            if alpha <= 0.003 {
-                continue;
+    // Rain frames: rebuild when the rendered region no longer covers the
+    // view, the tier changed, or new data arrived. While actively dragging
+    // the old region is kept and simply transformed, so panning never stalls.
+    let stale = match (&s.rv, s.rv_tier) {
+        (Some(rv), Some(t)) => t != tier || s.rv_gen != s.gen || (!rv.contains(&v) && !s.panning),
+        _ => true,
+    };
+    if stale {
+        build_frames(&mut s, tier, w, h);
+    }
+
+    if let Some(rv) = s.rv {
+        let n = s.frames.len();
+        if n > 0 {
+            let (sx, sy) = px(&v, w, h, rv.lat0 + rv.lat_span, rv.lon0);
+            let (ex, ey) = px(&v, w, h, rv.lat0, rv.lon0 + rv.lon_span);
+            let kx = (ex - sx) / REF_W as f64;
+            let ky = (ey - sy) / REF_H as f64;
+            let (i0, i1) = (
+                (s.playhead as usize).min(n - 1),
+                ((s.playhead as usize) + 1).min(n - 1),
+            );
+            let frac = s.playhead - s.playhead.floor();
+            let _ = cr.save();
+            let _ = cr.translate(sx, sy);
+            let _ = cr.scale(kx, ky);
+            for (idx, alpha) in [(i0, 1.0 - frac), (i1, frac)] {
+                if alpha <= 0.003 {
+                    continue;
+                }
+                let _ = cr.set_source_surface(&s.frames[idx], 0.0, 0.0);
+                let _ = cr.paint_with_alpha(alpha);
             }
-            let _ = cr.set_source_surface(&s.frames[idx], 0.0, 0.0);
-            let _ = cr.paint_with_alpha(alpha);
+            let _ = cr.restore();
         }
     }
 
     // City marker: white dot with a halo, like Apple's own.
     let (cx, cy) = px(&v, w, h, s.city_lat, s.city_lon);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
-    cr.arc(cx, cy, 11.0, 0.0, 2.0 * PI);
-    let _ = cr.fill();
-    cr.set_source_rgba(0.93, 0.95, 0.98, 0.95);
-    cr.arc(cx, cy, 4.5, 0.0, 2.0 * PI);
-    let _ = cr.fill();
-    cr.set_source_rgba(0.20, 0.45, 0.85, 0.9);
-    cr.set_line_width(2.0);
-    cr.arc(cx, cy, 6.0, 0.0, 2.0 * PI);
-    let _ = cr.stroke();
-    label(cr, cx, cy - 16.0, &s.place, 11.5, 1.0, true);
+    if cx > -30.0 && cx < w + 30.0 && cy > -30.0 && cy < h + 30.0 {
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
+        cr.arc(cx, cy, 11.0, 0.0, 2.0 * PI);
+        let _ = cr.fill();
+        cr.set_source_rgba(0.93, 0.95, 0.98, 0.95);
+        cr.arc(cx, cy, 4.5, 0.0, 2.0 * PI);
+        let _ = cr.fill();
+        cr.set_source_rgba(0.20, 0.45, 0.85, 0.9);
+        cr.set_line_width(2.0);
+        cr.arc(cx, cy, 6.0, 0.0, 2.0 * PI);
+        let _ = cr.stroke();
+        label(cr, cx, cy - 16.0, &s.place, 11.5, 1.0, true);
+    }
 
     // Compass-style attribution in the corner.
     label(cr, w - 8.0, h - 10.0, "Open-Meteo", 8.5, 0.45, true);
+}
+
+fn draw_coast(cr: &gtk::cairo::Context, v: &View, w: f64, h: f64) {
+    let land = Land::get();
+    let rings = land.rings_for(v.lat_span);
+    let boxes = land.bboxes_for(v.lat_span);
+    cr.set_antialias(gtk::cairo::Antialias::Default);
+    let mut any = false;
+    for (r, b) in rings.iter().zip(boxes.iter()) {
+        if b[2] < v.lon0 || b[0] > v.lon0 + v.lon_span || b[3] < v.lat0 || b[1] > v.lat0 + v.lat_span {
+            continue;
+        }
+        for (i, p) in r.iter().enumerate() {
+            let (x, y) = px(v, w, h, p[1], p[0]);
+            if i == 0 {
+                let _ = cr.move_to(x, y);
+            } else {
+                let _ = cr.line_to(x, y);
+            }
+        }
+        let _ = cr.close_path();
+        any = true;
+    }
+    if any {
+        cr.set_source_rgba(0.160, 0.196, 0.243, 1.0);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.75, 0.82, 0.92, 0.10);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+    }
 }
 
 /// Rounded-rectangle path used as the paint clip.
@@ -672,59 +1023,44 @@ fn label(cr: &gtk::cairo::Context, x: f64, y: f64, text: &str, size: f64, alpha:
     let _ = cr.show_text(text);
 }
 
-fn render_base(v: &View, w: f64, h: f64) -> ImageSurface {
-    let surf = ImageSurface::create(Format::ARgb32, w as i32, h as i32)
-        .expect("cairo surface");
-    {
-        let cr = gtk::cairo::Context::new(&surf).expect("cairo context");
-        let land = Land::get();
-        let rings = land.rings_for(v.lat_span);
-        let boxes = land.bboxes_for(v.lat_span);
-        cr.set_antialias(gtk::cairo::Antialias::Default);
-        let mut any = false;
-        for (r, b) in rings.iter().zip(boxes.iter()) {
-            if b[2] < v.lon0 || b[0] > v.lon0 + v.lon_span || b[3] < v.lat0 || b[1] > v.lat0 + v.lat_span {
-                continue;
-            }
-            for (i, p) in r.iter().enumerate() {
-                let (x, y) = px(v, w, h, p[1], p[0]);
-                if i == 0 {
-                    let _ = cr.move_to(x, y);
-                } else {
-                    let _ = cr.line_to(x, y);
-                }
-            }
-            let _ = cr.close_path();
-            any = true;
-        }
-        if any {
-            cr.set_source_rgba(0.160, 0.196, 0.243, 1.0);
-            let _ = cr.fill_preserve();
-            cr.set_source_rgba(0.75, 0.82, 0.92, 0.10);
-            cr.set_line_width(1.0);
-            let _ = cr.stroke();
-        }
-    }
-    surf
+/// Reference rasterisation size for the rain layer.
+const REF_W: usize = 560;
+const REF_H: usize = 300;
+/// Rain is rasterised for a region this much wider than the view, so small
+/// pans and zoom-ins reuse the layers without re-sampling.
+const OVERSIZE: f64 = 1.8;
+
+fn build_frames(s: &mut MapState, tier: Tier, w: f64, h: f64) {
+    let grid = match grid_for(s, tier) {
+        Some(g) => g.clone(),
+        None => return,
+    };
+    let span = s.lat_span.clamp(MIN_SPAN, MAX_SPAN);
+    let rv = view_with(s, w, h, (span * OVERSIZE).min(3.0));
+    s.frames = (0..grid.precip.len())
+        .map(|f| render_frame(&grid, &rv, f))
+        .collect();
+    s.rv = Some(rv);
+    s.rv_tier = Some(tier);
+    s.rv_gen = s.gen;
 }
 
-fn render_frame(grid: &RadarGrid, s: &MapState, frame: usize) -> ImageSurface {
+fn render_frame(grid: &RadarGrid, rv: &View, frame: usize) -> ImageSurface {
     // Frames rasterise at a fixed reference size; GTK scales them to the
     // widget, which keeps the play loop allocation-free. cairo's ImageSurface
     // only hands out immutable data in this cairo-rs version, so the pixels
     // are built in a plain Vec first and wrapped — one copy, once per frame.
-    const W: usize = 560;
-    const H: usize = 300;
-    let stride = W * 4;
-    let mut buf = vec![0u8; stride * H];
-    let v = view_for(s, W as f64, H as f64);
+    let w = REF_W;
+    let h = REF_H;
+    let stride = w * 4;
+    let mut buf = vec![0u8; stride * h];
     let block = 2; // px — cheap supersample of a 2 km model
     let mut by = 0usize;
-    while by < H {
-        let lat = v.lat0 + (1.0 - (by as f64 + block as f64 / 2.0) / H as f64) * v.lat_span;
+    while by < h {
+        let lat = rv.lat0 + (1.0 - (by as f64 + block as f64 / 2.0) / h as f64) * rv.lat_span;
         let mut bx = 0usize;
-        while bx < W {
-            let lon = v.lon0 + (bx as f64 + block as f64 / 2.0) / W as f64 * v.lon_span;
+        while bx < w {
+            let lon = rv.lon0 + (bx as f64 + block as f64 / 2.0) / w as f64 * rv.lon_span;
             if let Some((mm15, temp)) = sample(grid, frame, lat, lon) {
                 let (r, g, b, a) = precip_rgba(mm15 * 4.0, temp);
                 if a > 0.01 {
@@ -734,9 +1070,9 @@ fn render_frame(grid: &RadarGrid, s: &MapState, frame: usize) -> ImageSurface {
                     let pr = (r * a * 255.0) as u8;
                     let pa = (a * 255.0) as u8;
                     let mut y = by;
-                    while y < (by + block).min(H) {
+                    while y < (by + block).min(h) {
                         let mut x = bx;
-                        while x < (bx + block).min(W) {
+                        while x < (bx + block).min(w) {
                             let o = y * stride + x * 4;
                             buf[o] = pb;
                             buf[o + 1] = pg;
@@ -752,7 +1088,7 @@ fn render_frame(grid: &RadarGrid, s: &MapState, frame: usize) -> ImageSurface {
         }
         by += block;
     }
-    ImageSurface::create_for_data(buf, Format::ARgb32, W as i32, H as i32, stride as i32)
+    ImageSurface::create_for_data(buf, Format::ARgb32, w as i32, h as i32, stride as i32)
         .expect("cairo surface from owned buffer")
 }
 
@@ -863,5 +1199,41 @@ mod tests {
         };
         assert!(near(-3.9, 51.5), "Britain missing");
         assert!(near(139.7, 35.7), "Japan missing");
+    }
+
+    #[test]
+    fn zoom_stays_inside_its_limits() {
+        let mut span = 0.15;
+        for _ in 0..40 {
+            span = zoom_step(span, 1.0);
+        }
+        assert!((span - MAX_SPAN).abs() < 1e-9, "must stop at the regional view");
+        for _ in 0..40 {
+            span = zoom_step(span, -1.0);
+        }
+        assert!((span - MIN_SPAN).abs() < 1e-9, "must stop at the street view");
+        // A pinch at scale 1.0 must not change anything.
+        assert!((zoom_step(0.3, 0.0) - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tier_switches_on_zoom() {
+        assert_eq!(tier_for_span(0.15), Tier::Fine);
+        assert_eq!(tier_for_span(0.24), Tier::Fine);
+        assert_eq!(tier_for_span(0.25), Tier::Coarse);
+        assert_eq!(tier_for_span(0.6), Tier::Coarse);
+        let (fn_, fs) = Tier::Fine.dims();
+        let (cn, cs) = Tier::Coarse.dims();
+        assert!((fn_ as f64) * fs < (cn as f64) * cs, "coarse must cover more");
+    }
+
+    #[test]
+    fn rendered_region_contains_visible_region() {
+        let base = View { lat0: 51.3, lon0: -3.4, lat_span: 0.15, lon_span: 0.25 };
+        let big = View { lat0: 51.3 - 0.06, lon0: -3.4 - 0.1, lat_span: 0.27, lon_span: 0.45 };
+        assert!(big.contains(&base));
+        // A pan that pokes past the rendered region must report as stale.
+        let panned = View { lat0: base.lat0 + 0.1, ..base };
+        assert!(!big.contains(&panned));
     }
 }

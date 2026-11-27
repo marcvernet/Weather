@@ -181,7 +181,7 @@ fn clear_box(box_: &gtk::Box) {
 
 /// Run a blocking closure on a worker thread and deliver the result on the
 /// main context via a lightweight poll timer.
-fn spawn_task<T, F, C>(f: F, on_done: C)
+pub(crate) fn spawn_task<T, F, C>(f: F, on_done: C)
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -3594,17 +3594,9 @@ fn detail_body(
         }
         CardKind::Rain => {
             // Radar first: Apple leads the rain detail with the map, and so do we.
+            // The widget kicks off its own fine-tier fetch on construction and
+            // fetches the coarse tier lazily when the user zooms out.
             let map = crate::map::RainMap::new(&place, lat, lon);
-            {
-                let map_c = map.clone();
-                spawn_task(
-                    move || crate::map::fetch_radar(lat, lon),
-                    move |res| match res {
-                        Ok(grid) => map_c.set_data(grid),
-                        Err(_) => map_c.set_failed(),
-                    },
-                );
-            }
             let time_lbl = gtk::Label::builder()
                 .css_classes(["caption", "dim-label"])
                 .label("Now")
@@ -3650,6 +3642,12 @@ fn detail_body(
 
             body.append(&map.area);
             body.append(&controls);
+            let hint = gtk::Label::builder()
+                .css_classes(["caption", "dim-label"])
+                .label("Scroll or pinch to zoom · drag to pan · double-click to zoom in")
+                .halign(gtk::Align::Start)
+                .build();
+            body.append(&hint);
             body.append(&legend_box(&[
                 ("Light", (0.46, 0.70, 0.96)),
                 ("Moderate", (0.25, 0.55, 0.93)),

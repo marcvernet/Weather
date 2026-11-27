@@ -26,7 +26,9 @@ range bars, and a grid of glassy detail cards.
   Open-Meteo's 15-minute nowcast grid rasterised over bundled Natural Earth
   coastlines, blue rain bands fading to gold where it is cold enough to
   snow, a city marker — and a play button that loops the coming three hours
-  like Apple Weather's "Next hour" map.
+  like Apple Weather's "Next hour" map. Scroll, pinch or double-click to
+  zoom from street scale out to ~70 km (a coarser regional grid loads on
+  demand), and drag to pan.
 - **Locations** — auto-detects your location on first run (IP-based, no
   permissions needed), plus city search (Open-Meteo geocoding) with a saved
   list you can swipe through in a carousel. The detected home city is a
