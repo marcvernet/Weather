@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod fx;
+mod map;
 mod window;
 
 use adw::prelude::*;

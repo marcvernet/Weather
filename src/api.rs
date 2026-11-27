@@ -446,7 +446,7 @@ const BASE: &str = "https://api.open-meteo.com";
 
 pub type ApiResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(20))

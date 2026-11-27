@@ -10,6 +10,14 @@ use adw::prelude::*;
 use crate::api::{self, Forecast, Location, Theme};
 use crate::config::Config;
 
+// The detail dialog currently on screen, if any. An AdwDialog presents as
+// its own native and is not torn down with the main window, so a dialog left
+// open when the user quits would hold the application loop forever. Closing
+// the window force-closes it (see the close-request/destroy handlers).
+thread_local! {
+    static OPEN_DETAIL: RefCell<Option<adw::Dialog>> = const { RefCell::new(None) };
+}
+
 // ---------------------------------------------------------------------------
 // Per-location page
 // ---------------------------------------------------------------------------
@@ -583,6 +591,15 @@ impl WeatherWindow {
         let win = self.window.clone();
         let quit = gio::SimpleAction::new("quit", None);
         quit.connect_activate(move |_, _| {
+            // An open AdwDialog intercepts window closes (it closes itself
+            // instead) and its animated path can stall, leaving the window
+            // permanently unclosable. Dismiss it immediately first, then the
+            // window closes like any dialog-free app.
+            OPEN_DETAIL.with(|d| {
+                if let Some(dlg) = d.borrow_mut().take() {
+                    dlg.force_close();
+                }
+            });
             win.close();
         });
         self.window.application().unwrap().add_action(&quit);
@@ -620,7 +637,21 @@ impl WeatherWindow {
         let st = self.clone();
         self.window.connect_close_request(move |_| {
             st.remember_current_page(true);
+            OPEN_DETAIL.with(|d| {
+                if let Some(dlg) = d.borrow_mut().take() {
+                    dlg.force_close();
+                }
+            });
             glib::Propagation::Proceed
+        });
+        // Belt and braces: quit paths that destroy the window without running
+        // close-request must still not leave the dialog native alive.
+        self.window.connect_destroy(|_| {
+            OPEN_DETAIL.with(|d| {
+                if let Some(dlg) = d.borrow_mut().take() {
+                    dlg.force_close();
+                }
+            });
         });
 
         let st = self.clone();
@@ -1878,7 +1909,12 @@ impl WeatherWindow {
             let win_c = self.window.clone();
             let is_f_c = is_f;
             let start_c = start;
-            Rc::new(move |kind| show_detail(&win_c, kind, &fc_c, is_f_c, start_c))
+            let place_c = page.location.name.clone();
+            let lat_c = page.location.latitude;
+            let lon_c = page.location.longitude;
+            Rc::new(move |kind| {
+                show_detail(&win_c, kind, &fc_c, is_f_c, start_c, lat_c, lon_c, place_c.clone())
+            })
         };
         // Debug hook: WEATHER_TEST_DETAIL=uv|wind|moon|... opens a dialog on load.
         if let Ok(k) = std::env::var("WEATHER_TEST_DETAIL") {
@@ -3190,12 +3226,21 @@ fn show_detail(
     fc: &Forecast,
     is_f: bool,
     start: usize,
+    lat: f64,
+    lon: f64,
+    place: String,
 ) {
     let dialog = adw::Dialog::builder()
         .title(kind.title())
         .content_width(560)
         .content_height(600)
         .build();
+    OPEN_DETAIL.with(|d| *d.borrow_mut() = Some(dialog.clone()));
+    // Once dismissed (✕, Escape or a forced close on quit) drop the registry
+    // reference so a stale dialog never pins its widget tree.
+    dialog.connect_closed(|_d| {
+        OPEN_DETAIL.with(|d| d.borrow_mut().take());
+    });
     let toolbar = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
     header.set_show_end_title_buttons(false);
@@ -3218,7 +3263,7 @@ fn show_detail(
         .margin_end(14)
         .margin_top(10)
         .margin_bottom(18)
-        .child(&detail_body(kind, fc, is_f, start))
+        .child(&detail_body(kind, fc, is_f, start, lat, lon, &place))
         .build();
     let scroller = gtk::ScrolledWindow::builder()
         .vexpand(true)
@@ -3232,7 +3277,15 @@ fn show_detail(
 }
 
 /// The dialog contents: a 24 h chart plus contextual stat rows per card.
-fn detail_body(kind: CardKind, fc: &Forecast, is_f: bool, start: usize) -> gtk::Box {
+fn detail_body(
+    kind: CardKind,
+    fc: &Forecast,
+    is_f: bool,
+    start: usize,
+    lat: f64,
+    lon: f64,
+    place: &str,
+) -> gtk::Box {
     let body = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(8)
@@ -3540,8 +3593,71 @@ fn detail_body(kind: CardKind, fc: &Forecast, is_f: bool, start: usize) -> gtk::
             body.append(&info_row("Full moon", &mi.full_date));
         }
         CardKind::Rain => {
+            // Radar first: Apple leads the rain detail with the map, and so do we.
+            let map = crate::map::RainMap::new(&place, lat, lon);
+            {
+                let map_c = map.clone();
+                spawn_task(
+                    move || crate::map::fetch_radar(lat, lon),
+                    move |res| match res {
+                        Ok(grid) => map_c.set_data(grid),
+                        Err(_) => map_c.set_failed(),
+                    },
+                );
+            }
+            let time_lbl = gtk::Label::builder()
+                .css_classes(["caption", "dim-label"])
+                .label("Now")
+                .valign(gtk::Align::Center)
+                .build();
+            let map_t = map.clone();
+            let time_c = time_lbl.clone();
+            map.set_frame_cb(move |i| time_c.set_text(&map_t.time_label(i)));
+
+            let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            controls.set_margin_top(2);
+            let play = gtk::Button::builder().build();
+            play.add_css_class("flat");
+            let pb = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(6)
+                .build();
+            let picon = gtk::Image::from_icon_name("media-playback-start-symbolic");
+            let plbl = gtk::Label::builder().label("Play radar").build();
+            pb.append(&picon);
+            pb.append(&plbl);
+            play.set_child(Some(&pb));
+            let map_b = map.clone();
+            play.connect_clicked(move |_| {
+                let m = map_b.clone();
+                m.set_playing(!m.is_playing());
+            });
+            let icon_g = picon.clone();
+            let lbl_g = plbl.clone();
+            map.set_toggle_cb(move |on| {
+                icon_g.set_icon_name(Some(if on {
+                    "media-playback-pause-symbolic"
+                } else {
+                    "media-playback-start-symbolic"
+                }));
+                lbl_g.set_text(if on { "Pause" } else { "Play radar" });
+            });
+            controls.append(&play);
+            let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            spacer.set_hexpand(true);
+            controls.append(&spacer);
+            controls.append(&time_lbl);
+
+            body.append(&map.area);
+            body.append(&controls);
+            body.append(&legend_box(&[
+                ("Light", (0.46, 0.70, 0.96)),
+                ("Moderate", (0.25, 0.55, 0.93)),
+                ("Heavy", (0.16, 0.40, 0.86)),
+                ("Intense", (0.62, 0.28, 0.78)),
+                ("Snow", (0.99, 0.78, 0.40)),
+            ]));
             let pop = take24_opt(&fc.hourly.precipitation_probability, start);
-            body.append(&legend_box(&[("Chance of precipitation", (0.35, 0.62, 0.98))]));
             body.append(&line_chart(&[("pop", pop.clone(), (0.35, 0.62, 0.98))], "%"));
             let pmax = fin_max(&pop);
             if pmax.is_finite() {
@@ -3551,6 +3667,7 @@ fn detail_body(kind: CardKind, fc: &Forecast, is_f: bool, start: usize) -> gtk::
             body.append(&info_row("Total today", &format!("{:.1} mm", mm)));
             let hrs = *fc.daily.precipitation_hours.first().unwrap_or(&0.0);
             body.append(&info_row("Duration", &format!("{} h", hrs.round())));
+            body.append(&info_row("Radar", "Open-Meteo · 15-min nowcast"));
         }
     }
     body

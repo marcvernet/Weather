@@ -14,7 +14,7 @@ fn craters_survive_the_lit_region_clip() {
     cr.set_source_rgba(0.0, 0.0, 0.0, 1.0);
     cr.paint().unwrap();
 
-    cr.save();
+    let _ = cr.save();
     cr.translate(50.0, 50.0);
     let r = 40.0;
     cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
@@ -33,7 +33,7 @@ fn craters_survive_the_lit_region_clip() {
     cr.new_path();
     cr.arc(-0.4 * r, 0.0, 0.08 * r, 0.0, TAU);
     cr.fill().unwrap();
-    cr.restore();
+    let _ = cr.restore();
     drop(cr); // release the extra surface reference so data() can take exclusive access
     surface.flush();
 

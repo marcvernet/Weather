@@ -22,6 +22,11 @@ range bars, and a grid of glassy detail cards.
   Humidity, Dew Point, Pressure (gauge), Visibility, Sun (arc), Moon (real
   phase rendered to the pixel) and Chance of Rain. Every card is tappable
   and opens a detail dialog with its own chart.
+- **Precipitation radar** — the rain card embeds a real mini weather map:
+  Open-Meteo's 15-minute nowcast grid rasterised over bundled Natural Earth
+  coastlines, blue rain bands fading to gold where it is cold enough to
+  snow, a city marker — and a play button that loops the coming three hours
+  like Apple Weather's "Next hour" map.
 - **Locations** — auto-detects your location on first run (IP-based, no
   permissions needed), plus city search (Open-Meteo geocoding) with a saved
   list you can swipe through in a carousel. The detected home city is a
@@ -35,9 +40,11 @@ range bars, and a grid of glassy detail cards.
 Forecasts come from [Open-Meteo](https://open-meteo.com), air quality from
 its air-quality API, and city search from its geocoding API — all free, with
 no API key, account or advertising. The initial "where am I" lookup uses
-[ipwho.is](https://ipwho.is). The app says so too: a quiet *Weather data by
-Open-Meteo.com* footer sits at the bottom of every page and links to the
-provider, and the About window names both sources.
+[ipwho.is](https://ipwho.is). The radar's coastlines are a pre-simplified
+extract of [Natural Earth](https://www.naturalearthdata.com) public-domain
+land polygons, bundled in the binary. The app says so too: a quiet
+*Weather data by Open-Meteo.com* footer sits at the bottom of every page and
+links to the provider, and the About window names both sources.
 
 ## Installing on GNOME
 
