@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Marc Vernet -->
+<component type="desktop-application">
+  <id>com.github.marcvernet.Weather</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Weather</name>
+  <summary>Forecasts that put the weather first</summary>
+  <description>
+    <p>
+      Weather shows what is happening outside and what is coming: the next
+      few hours, the ten days ahead, and the details that actually decide
+      what you wear — rain, wind, UV, dew point, pressure, visibility, feels
+      like, the sun's arc and air quality.
+    </p>
+    <p>
+      The background reflects the sky you are looking at, from star fields at
+      night to drifting clouds, drizzle, snow, fog and thunderstorms. Save
+      your places, search any city in the world, or let the app work out where
+      you are when it starts.
+    </p>
+    <p>
+      All forecasts come from Open-Meteo. No account, no API key and no
+      advertising.
+    </p>
+  </description>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <keywords>
+    <keyword translate="no">weather</keyword>
+    <keyword translate="no">forecast</keyword>
+    <keyword translate="no">meteorology</keyword>
+    <keyword translate="no">rain</keyword>
+  </keywords>
+  <url type="homepage">https://github.com/marcvernet/Weather</url>
+  <url type="bugtracker">https://github.com/marcvernet/Weather/issues</url>
+  <developer_name>Marc Vernet</developer_name>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-11-28">
+      <description>
+        <p>First release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

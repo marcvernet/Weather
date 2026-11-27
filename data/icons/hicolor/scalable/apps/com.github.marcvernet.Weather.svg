@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0f4c8f"/>
+      <stop offset="0.6" stop-color="#2e7cc4"/>
+      <stop offset="1" stop-color="#7cc0ef"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#sky)"/>
+  <g stroke="#ffd75e" stroke-width="5" stroke-linecap="round">
+    <line x1="46" y1="20" x2="46" y2="28"/>
+    <line x1="46" y1="64" x2="46" y2="72"/>
+    <line x1="20" y1="46" x2="28" y2="46"/>
+    <line x1="64" y1="46" x2="72" y2="46"/>
+    <line x1="27.6" y1="27.6" x2="33.2" y2="33.2"/>
+    <line x1="58.8" y1="58.8" x2="64.4" y2="64.4"/>
+    <line x1="27.6" y1="64.4" x2="33.2" y2="58.8"/>
+    <line x1="58.8" y1="33.2" x2="64.4" y2="27.6"/>
+  </g>
+  <circle cx="46" cy="46" r="16" fill="#ffd75e"/>
+  <circle cx="40.5" cy="40.5" r="10" fill="#ffe690" opacity="0.85"/>
+  <g fill="#f4f7fb">
+    <circle cx="58" cy="80" r="15"/>
+    <circle cx="82" cy="72" r="19"/>
+    <rect x="42" y="80" width="54" height="15" rx="7.5"/>
+  </g>
+  <g fill="#7cc4f2">
+    <path d="M60 104c-2.2 3.9-3.4 6-3.4 7.8a3.4 3.4 0 0 0 6.8 0c0-1.8-1.2-3.9-3.4-7.8Z"/>
+    <path d="M74 106c-2.2 3.9-3.4 6-3.4 7.8a3.4 3.4 0 0 0 6.8 0c0-1.8-1.2-3.9-3.4-7.8Z"/>
+  </g>
+</svg>

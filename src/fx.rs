@@ -1,0 +1,797 @@
+// ---------------------------------------------------------------------------
+// Subtle animated background effects (stars, drifting clouds, rain, snow,
+// fog) painted on a transparent overlay above the condition gradient.
+//
+// Everything is deliberately understated: low alphas, slow motion, no
+// cartoon shapes. Coordinates are normalised (0..1) so the field keeps its
+// composition while the window is resized.
+// ---------------------------------------------------------------------------
+
+use std::cell::RefCell;
+use std::f64::consts::TAU;
+use std::rc::Rc;
+use std::time::Instant;
+
+use adw::prelude::*;
+
+use crate::api::Theme;
+
+// ---------------------------------------------------------------------------
+// Tiny inline RNG (xorshift64*) — avoids vendoring the rand crate.
+// ---------------------------------------------------------------------------
+
+pub struct Rng(u64);
+
+impl Rng {
+    fn new() -> Self {
+        Rng(0x9E37_79B9_7F4A_7C15)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn f(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn range(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.f()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Effect model
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Effect {
+    None,
+    Stars,
+    Clouds,
+    Rain,
+    Thunder,
+    Snow,
+    Fog,
+}
+
+impl Effect {
+    fn for_theme(t: Theme) -> Self {
+        match t {
+            // A daytime clear sky is already bright; animating it reads as
+            // gimmicky. Only the night sky gets stars.
+            Theme::ClearDay => Effect::None,
+            Theme::ClearNight => Effect::Stars,
+            Theme::CloudyDay | Theme::CloudyNight => Effect::Clouds,
+            Theme::RainDay | Theme::RainNight => Effect::Rain,
+            Theme::Thunder => Effect::Thunder,
+            Theme::SnowDay | Theme::SnowNight => Effect::Snow,
+            Theme::Fog => Effect::Fog,
+        }
+    }
+
+    /// Preview override from WEATHER_TEST_FX, e.g. "rain", "cloudy", "snow".
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "clear" | "clear-day" | "none" => Effect::None,
+            "stars" | "clear-night" => Effect::Stars,
+            "clouds" | "cloudy" | "cloudy-day" | "cloudy-night" => Effect::Clouds,
+            "rain" | "rain-day" | "rain-night" => Effect::Rain,
+            "thunder" | "lightning" => Effect::Thunder,
+            "snow" | "snow-day" | "snow-night" => Effect::Snow,
+            "fog" => Effect::Fog,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Particle {
+    x: f64,   // 0..1
+    y: f64,   // 0..1
+    vx: f64,  // width fractions per second
+    vy: f64,  // height fractions per second
+    size: f64,
+    alpha: f64,
+    phase: f64, // twinkle / sway phase
+    drift: f64, // sway frequency
+}
+
+#[derive(Clone, Copy)]
+struct BoltSeg {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    w: f64, // main stroke vs fork
+}
+
+/// Strike duration; long enough to read, short enough to feel real.
+const FLASH_TOTAL: f64 = 0.18;
+
+struct FxState {
+    effect: Effect,
+    forced: Option<Effect>,
+    particles: Vec<Particle>,
+    rng: Rng,
+    t: f64,
+    last: Instant,
+    seeded: bool,
+    flash: f64,
+    next_flash: f64,
+    bolt: Vec<BoltSeg>,
+    /// Pre-rendered puff sprite: blitting this is many times cheaper than
+    /// evaluating a radial gradient per pixel on every frame.
+    puff: gtk::cairo::ImageSurface,
+    /// How hard it is falling, 0.0 drizzle … 1.0 downpour. Scales the density,
+    /// weight and speed of the precipitation field.
+    intensity: f64,
+    /// Honour the desktop's "Reduce motion" setting.
+    animated: bool,
+}
+
+/// Milliseconds between repaints, per effect. Every repaint costs a
+/// full-window render, and cloud drift, fog and star twinkle are far below
+/// the frame rate where extra frames read as motion — only falling
+/// precipitation needs 30 fps.
+fn frame_interval(effect: Effect) -> u32 {
+    match effect {
+        Effect::Rain | Effect::Thunder => 33, // 30 fps
+        Effect::Snow => 50,                    // 20 fps
+        Effect::Clouds | Effect::Fog => 66,    // 15 fps
+        Effect::Stars => 100,                  // 10 fps
+        Effect::None => u32::MAX,
+    }
+}
+
+/// Build the reusable soft puff: a white radial falloff on a transparent
+/// 96x96 tile, drawn once and then scaled per blob.
+fn make_puff() -> gtk::cairo::ImageSurface {
+    const N: i32 = 96;
+    let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, N, N)
+        .expect("image surface for the cloud sprite");
+    if let Ok(cr) = gtk::cairo::Context::new(&surf) {
+        let c = N as f64 / 2.0;
+        let g = gtk::cairo::RadialGradient::new(c, c, 0.0, c, c, c);
+        let _ = g.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 1.0);
+        let _ = g.add_color_stop_rgba(0.6, 1.0, 1.0, 1.0, 0.55);
+        let _ = g.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+        let _ = cr.set_source(g);
+        let _ = cr.paint();
+    }
+    surf
+}
+
+impl FxState {
+    fn animations_enabled() -> bool {
+        gtk::Settings::default()
+            .map(|s| glib::object::ObjectExt::property::<bool>(&s, "gtk-enable-animations"))
+            .unwrap_or(true)
+    }
+
+    /// How long to wait between repaints for the current effect.
+    fn frame_interval(&self) -> u32 {
+        frame_interval(self.effect)
+    }
+
+    /// Particle count for a precipitation field at the current intensity.
+    /// Kept well above zero: drizzle must still read as rain, not as nothing.
+    fn dense(&self, base: usize) -> usize {
+        let f = 0.45 + 0.55 * self.intensity.clamp(0.0, 1.0);
+        ((base as f64) * f).round() as usize
+    }
+
+    fn seed(&mut self) {
+        self.particles.clear();
+        if self.effect == Effect::None {
+            self.seeded = true;
+            return;
+        }
+        let n = match self.effect {
+            Effect::Stars => 140,
+            Effect::Clouds => 26,
+            // precipitation scales with the data: a drizzle should not look
+            // like a cloudburst, but it must still be clearly visible
+            Effect::Rain => self.dense(260),
+            Effect::Thunder => self.dense(280),
+            Effect::Snow => self.dense(140),
+            Effect::Fog => 7,
+            Effect::None => 0,
+        };
+        let weight = 0.75 + 0.25 * self.intensity.clamp(0.0, 1.0);
+        for _ in 0..n {
+            let p = match self.effect {
+                Effect::Stars => Particle {
+                    x: self.rng.f(),
+                    y: self.rng.range(0.0, 0.92),
+                    vx: 0.0,
+                    vy: 0.0,
+                    size: self.rng.range(0.7, 2.1),
+                    alpha: self.rng.range(0.35, 0.95),
+                    phase: self.rng.range(0.0, TAU),
+                    drift: self.rng.range(0.35, 1.4),
+                },
+                Effect::Clouds => {
+                    let layer = self.rng.f(); // depth: far blobs slower/smaller
+                    Particle {
+                        x: self.rng.range(-0.25, 1.25),
+                        y: self.rng.range(0.02, 0.75),
+                        vx: 0.004 + layer * 0.014,
+                        vy: 0.0,
+                        size: 0.09 + layer * 0.14,
+                        alpha: 0.028 + layer * 0.045,
+                        phase: self.rng.range(0.0, TAU),
+                        drift: self.rng.range(0.05, 0.18),
+                    }
+                }
+                Effect::Rain | Effect::Thunder => {
+                    // Depth: a handful of long, bright, heavy streaks near the
+                    // window and many short faint ones behind them. Uniform
+                    // 1 px lines at 20 % alpha read as dust, not rain.
+                    let near = self.rng.f();
+                    Particle {
+                        x: self.rng.range(-0.15, 1.15),
+                        y: self.rng.range(-1.0, 1.0),
+                        vx: -0.050 - near * 0.030,
+                        vy: (0.85 + near * 0.35 + self.rng.range(-0.05, 0.05)) * weight,
+                        size: 0.018 + near * 0.032, // streak length, height frac
+                        alpha: (0.14 + near * 0.28) * weight,
+                        phase: 0.0,
+                        drift: 0.8 + near * 1.5, // stroke width, px
+                    }
+                }
+                Effect::Snow => {
+                    // Same depth idea as rain: bigger flakes are nearer, so
+                    // they are brighter and fall faster. Tiny uniform dots
+                    // vanished against the gradient.
+                    let near = self.rng.f();
+                    Particle {
+                        x: self.rng.range(-0.05, 1.05),
+                        y: self.rng.range(-1.0, 1.0),
+                        vx: 0.0,
+                        vy: (0.026 + near * 0.055) * weight,
+                        size: 1.5 + near * 2.9,
+                        alpha: (0.48 + near * 0.44) * weight,
+                        phase: self.rng.range(0.0, TAU),
+                        drift: self.rng.range(0.3, 0.9),
+                    }
+                }
+                Effect::Fog => Particle {
+                    x: self.rng.range(-0.4, 1.4),
+                    y: self.rng.range(0.1, 0.9),
+                    vx: self.rng.range(0.003, 0.008) * if self.rng.f() > 0.5 { 1.0 } else { -1.0 },
+                    vy: 0.0,
+                    size: self.rng.range(0.22, 0.40),
+                    alpha: self.rng.range(0.045, 0.095),
+                    phase: self.rng.range(0.0, TAU),
+                    drift: self.rng.range(0.03, 0.08),
+                },
+                Effect::None => unreachable!(),
+            };
+            self.particles.push(p);
+        }
+        self.seeded = true;
+    }
+
+    fn advance(&mut self, dt: f64) {
+        self.t += dt;
+        for p in &mut self.particles {
+            match self.effect {
+                Effect::Clouds | Effect::Fog => {
+                    p.x += p.vx * dt;
+                    // breathe: blobs gently swell and fade as they drift
+                    p.y += (self.t * p.drift + p.phase).sin() * 0.0006;
+                    if p.vx > 0.0 && p.x > 1.45 {
+                        p.x = -0.45;
+                    } else if p.vx < 0.0 && p.x < -0.45 {
+                        p.x = 1.45;
+                    }
+                }
+                Effect::Rain | Effect::Thunder => {
+                    p.x += p.vx * dt;
+                    p.y += p.vy * dt;
+                    if p.y > 1.05 {
+                        p.y = -0.08 - self.rng.f() * 0.4;
+                        p.x = self.rng.range(-0.15, 1.15);
+                    }
+                }
+                Effect::Snow => {
+                    p.y += p.vy * dt;
+                    p.x += ((self.t * p.drift + p.phase).sin() * 0.012 + 0.004) * dt;
+                    if p.y > 1.05 {
+                        p.y = -0.05 - self.rng.f() * 0.3;
+                        p.x = self.rng.range(-0.05, 1.05);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.effect == Effect::Thunder {
+            if self.t >= self.next_flash {
+                self.generate_bolt();
+                self.flash = FLASH_TOTAL;
+                self.next_flash = self.t + self.rng.range(6.0, 16.0);
+            }
+            if self.flash > 0.0 {
+                self.flash = (self.flash - dt).max(0.0);
+            }
+        }
+    }
+
+    /// A jagged top-down stroke with one short fork.
+    fn generate_bolt(&mut self) {
+        self.bolt.clear();
+        let step = 0.045;
+        let segs = (self.rng.range(0.35, 0.7) / step) as usize;
+        let mut x = self.rng.range(0.15, 0.85);
+        let mut y = 0.0;
+        for _ in 0..segs.max(4) {
+            let (nx, ny) = (x + self.rng.range(-0.035, 0.035), y + step);
+            self.bolt.push(BoltSeg { x1: x, y1: y, x2: nx, y2: ny, w: 1.0 });
+            x = nx;
+            y = ny;
+        }
+        // one fork off an upper-middle segment
+        let idx = ((segs.max(4) as f64) * self.rng.range(0.3, 0.7)) as usize;
+        if let Some(s) = self.bolt.get(idx) {
+            let (mut bx, mut by) = (s.x2, s.y2);
+            let dir = if self.rng.f() > 0.5 { 1.0 } else { -1.0 };
+            for _ in 0..4 {
+                let (nx, ny) =
+                    (bx + dir * self.rng.range(0.012, 0.038), by + step * self.rng.range(0.6, 1.0));
+                self.bolt.push(BoltSeg { x1: bx, y1: by, x2: nx, y2: ny, w: 0.55 });
+                bx = nx;
+                by = ny;
+            }
+        }
+    }
+
+    fn paint(&self, cr: &gtk::cairo::Context, w: f64, h: f64) {
+        if matches!(self.effect, Effect::Rain | Effect::Thunder) {
+            // droplets read as water with rounded ends rather than blunt ones
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+        }
+        for p in &self.particles {
+            match self.effect {
+                Effect::Stars => {
+                    let tw = 0.62 + 0.38 * (self.t * p.drift + p.phase).sin();
+                    let a = p.alpha * tw;
+                    let (x, y, r) = (p.x * w, p.y * h, p.size);
+                    // soft halo + crisp core, like a real pin-point star
+                    cr.set_source_rgba(0.85, 0.9, 1.0, a * 0.16);
+                    cr.arc(x, y, r * 2.6, 0.0, TAU);
+                    let _ = cr.fill();
+                    cr.set_source_rgba(1.0, 1.0, 1.0, a);
+                    cr.arc(x, y, r, 0.0, TAU);
+                    let _ = cr.fill();
+                }
+                Effect::Clouds | Effect::Fog => {
+                    self.paint_blob(cr, p.x * w, p.y * h, p.size * w, p.alpha);
+                }
+                Effect::Rain | Effect::Thunder => {
+                    let len = p.size * h;
+                    let (x, y) = (p.x * w, p.y * h);
+                    cr.set_source_rgba(0.82, 0.88, 0.95, p.alpha);
+                    cr.set_line_width(p.drift);
+                    cr.move_to(x, y);
+                    cr.line_to(x - len * 0.16, y + len);
+                    let _ = cr.stroke();
+                }
+                Effect::Snow => {
+                    // soft halo plus a brighter core: a flat white disc looks
+                    // like a dot, this looks like a flake
+                    let (x, y) = (p.x * w, p.y * h);
+                    cr.set_source_rgba(1.0, 1.0, 1.0, p.alpha * 0.22);
+                    cr.arc(x, y, p.size * 1.9, 0.0, TAU);
+                    let _ = cr.fill();
+                    cr.set_source_rgba(1.0, 1.0, 1.0, p.alpha);
+                    cr.arc(x, y, p.size, 0.0, TAU);
+                    let _ = cr.fill();
+                }
+                Effect::None => {}
+            }
+        }
+        if self.effect == Effect::Thunder && self.flash > 0.0 {
+            let p = 1.0 - self.flash / FLASH_TOTAL; // 0 at strike → 1 at fade-out
+            // quick flicker riding on the decay reads as a real discharge
+            let intensity = (1.0 - p) * (0.55 + 0.45 * (p * 24.0).sin().max(0.0));
+            // sky brightening, strongest at the top
+            let g = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, h * 0.8);
+            let _ = g.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.10 * intensity);
+            let _ = g.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+            let _ = cr.set_source(g);
+            let _ = cr.paint();
+            // the bolt: wide soft glow + bright thin core
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            for s in &self.bolt {
+                cr.set_line_width(7.0 * s.w);
+                cr.set_source_rgba(0.72, 0.83, 1.0, 0.20 * intensity);
+                cr.move_to(s.x1 * w, s.y1 * h);
+                cr.line_to(s.x2 * w, s.y2 * h);
+                let _ = cr.stroke();
+            }
+            for s in &self.bolt {
+                cr.set_line_width(1.6 * s.w);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.95 * intensity);
+                cr.move_to(s.x1 * w, s.y1 * h);
+                cr.line_to(s.x2 * w, s.y2 * h);
+                let _ = cr.stroke();
+            }
+        }
+    }
+
+    /// A wispy stretched cloud puff: radial gradient, flattened vertically.
+    fn paint_blob(&self, cr: &gtk::cairo::Context, cx: f64, cy: f64, r: f64, alpha: f64) {
+        let _ = cr.save();
+        cr.translate(cx, cy);
+        cr.scale(1.0, 0.42);
+        let n = self.puff.width().max(1) as f64;
+        let k = (r * 2.0) / n;
+        cr.scale(k, k);
+        if cr
+            .set_source_surface(&self.puff, -n / 2.0, -n / 2.0)
+            .is_ok()
+        {
+            let _ = cr.paint_with_alpha(alpha);
+        }
+        let _ = cr.restore();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public widget
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct WeatherFx {
+    pub area: gtk::DrawingArea,
+    state: Rc<RefCell<FxState>>,
+}
+
+impl WeatherFx {
+    pub fn new() -> Self {
+        let forced = std::env::var("WEATHER_TEST_FX").ok().and_then(|s| Effect::from_name(&s));
+        let state = Rc::new(RefCell::new(FxState {
+            effect: Effect::None,
+            forced,
+            particles: Vec::new(),
+            rng: Rng::new(),
+            t: 0.0,
+            last: Instant::now(),
+            seeded: false,
+            flash: 0.0,
+            next_flash: 5.0,
+            bolt: Vec::new(),
+            puff: make_puff(),
+            intensity: 1.0,
+            animated: FxState::animations_enabled(),
+        }));
+
+        let area = gtk::DrawingArea::builder()
+            .can_focus(false)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
+        let st = state.clone();
+        area.set_draw_func(move |_a, cr, w, h| {
+            let s = st.borrow();
+            if s.effect == Effect::None || s.particles.is_empty() {
+                return;
+            }
+            s.paint(cr, w as f64, h as f64);
+        });
+
+        // Wakes at 16 ms but only repaints on the effect's own cadence (see
+        // `frame_interval`), and never while the window is unmapped, so a
+        // hidden window costs nothing. dt is clamped so returning from the
+        // background never teleports particles.
+        let (st2, area2) = (state.clone(), area.clone());
+        glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+            let mut s = st2.borrow_mut();
+            if s.effect == Effect::None || !area2.is_mapped() {
+                s.last = Instant::now();
+                return glib::ControlFlow::Continue;
+            }
+            if !s.animated {
+                // "Reduce motion": draw the field once, then hold it still.
+                if !s.seeded {
+                    s.seed();
+                    area2.queue_draw();
+                }
+                s.last = Instant::now();
+                return glib::ControlFlow::Continue;
+            }
+            let now = Instant::now();
+            let elapsed = now.duration_since(s.last).as_millis() as u32;
+            if elapsed < s.frame_interval() {
+                return glib::ControlFlow::Continue;
+            }
+            let dt = (elapsed as f64 / 1000.0).clamp(0.0, 0.25);
+            s.last = now;
+            if !s.seeded {
+                s.seed();
+            }
+            s.advance(dt);
+            area2.queue_draw();
+            glib::ControlFlow::Continue
+        });
+
+        let this = Self { area, state };
+
+        // Debug hook: report what the field actually contains and paints, so
+        // the animation layer can be verified without a screenshot.
+        if std::env::var("WEATHER_TEST_FX_STATS").is_ok() {
+            for delay in [1_500, 4_000] {
+                let fx = this.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(delay), move || {
+                    fx.dump_stats();
+                });
+            }
+        }
+
+        this
+    }
+
+    /// `WEATHER_TEST_FX_STATS=1`: print the effect, its particle count and
+    /// how many pixels it really covers (lit of the sampled area).
+    fn dump_stats(&self) {
+        let s = self.state.borrow();
+        let (w, h) = (400i32, 300i32);
+        let mut lit = 0usize;
+        if let Ok(mut surf) = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w, h) {
+            let stride;
+            {
+                match gtk::cairo::Context::new(&surf) {
+                    Ok(cr) => s.paint(&cr, w as f64, h as f64),
+                    Err(_) => return,
+                }
+                stride = surf.stride() as usize;
+            }
+            if let Ok(data) = surf.data() {
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        if data[y * stride + x * 4 + 3] > 4 {
+                            lit += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "[fx] {:?} particles={} seeded={} animated={} mapped={} t={:.2} lit={}/{}",
+            s.effect,
+            s.particles.len(),
+            s.seeded,
+            s.animated,
+            self.area.is_mapped(),
+            s.t,
+            lit,
+            (w * h) as usize
+        );
+    }
+
+    /// Switch the animation for the given weather condition (or the
+    /// WEATHER_TEST_FX override). `intensity` says how hard the precipitation
+    /// is falling — 0.1 for drizzle, 1.0 for a cloudburst — and is ignored by
+    /// the fields that do not fall.
+    pub fn set_sky(&self, theme: Theme, intensity: f64) {
+        let want = match self.state.borrow().forced {
+            Some(f) => f,
+            None => Effect::for_theme(theme),
+        };
+        let intensity = intensity.clamp(0.0, 1.0);
+        let mut s = self.state.borrow_mut();
+        s.animated = FxState::animations_enabled();
+        // re-seeding shuffles the field, so only do it when the rain really
+        // changed character rather than by a whisker
+        let reshuffle = (intensity - s.intensity).abs() >= 0.15;
+        if s.effect != want || (reshuffle && want != Effect::None) {
+            s.effect = want;
+            s.intensity = intensity;
+            s.seeded = false;
+            s.flash = 0.0;
+            s.bolt.clear();
+            s.next_flash = s.t + s.rng.range(3.0, 8.0);
+            self.area.queue_draw();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: the animation must keep moving, and keep doing it cheaply.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(effect: Effect) -> FxState {
+        FxState {
+            effect,
+            forced: None,
+            particles: Vec::new(),
+            rng: Rng::new(),
+            t: 0.0,
+            last: Instant::now(),
+            seeded: false,
+            flash: 0.0,
+            next_flash: 5.0,
+            bolt: Vec::new(),
+            puff: make_puff(),
+            intensity: 1.0,
+            animated: true,
+        }
+    }
+
+    /// A field that quietly stops moving is a cheap but invisible regression.
+    #[test]
+    fn drifting_effects_actually_drift() {
+        for effect in [Effect::Rain, Effect::Snow, Effect::Clouds, Effect::Fog] {
+            let mut s = state(effect);
+            s.seed();
+            assert!(!s.particles.is_empty(), "{effect:?} should have particles");
+            let before: Vec<f64> = s.particles.iter().map(|p| p.x + p.y).collect();
+            for _ in 0..30 {
+                s.advance(0.033);
+            }
+            let moved = s
+                .particles
+                .iter()
+                .zip(&before)
+                .filter(|(p, b)| (p.x + p.y - *b).abs() > 1e-9)
+                .count();
+            assert!(
+                moved > s.particles.len() / 2,
+                "{effect:?}: only {moved} of {} particles moved",
+                s.particles.len()
+            );
+        }
+    }
+
+    /// Recycled precipitation must come back over the window instead of
+    /// drifting away for good.
+    #[test]
+    fn precipitation_recycles_into_view() {
+        let mut s = state(Effect::Rain);
+        s.seed();
+        for _ in 0..600 {
+            s.advance(0.033);
+        }
+        assert!(
+            s.particles.iter().all(|p| p.y < 1.1),
+            "rain escaped the window"
+        );
+        assert!(
+            s.particles.iter().any(|p| p.y > 0.5),
+            "rain all stacked up above the top edge"
+        );
+    }
+
+    #[test]
+    fn thunder_strikes_and_fades() {
+        let mut s = state(Effect::Thunder);
+        s.seed();
+        let mut fired = false;
+        for _ in 0..600 {
+            s.advance(0.05); // up to 30 s of simulated sky
+            if !s.bolt.is_empty() {
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired, "no bolt within 30 s");
+        assert!(s.flash > 0.0, "the strike should leave a flash");
+        for _ in 0..20 {
+            s.advance(0.05);
+        }
+        assert_eq!(s.flash, 0.0, "the flash must fade out, not stick");
+    }
+
+    /// Clouds and fog blit a cached puff instead of evaluating a gradient per
+    /// pixel; a failing blit would leave the sky blank with no error.
+    #[test]
+    fn puff_blits_onto_the_target() {
+        use gtk::cairo::{Context, Format, ImageSurface};
+        let mut target = ImageSurface::create(Format::ARgb32, 64, 64).unwrap();
+        {
+            let cr = Context::new(&target).unwrap();
+            state(Effect::Clouds).paint_blob(&cr, 32.0, 32.0, 26.0, 1.0);
+        }
+        let stride = target.stride() as usize;
+        let data = target.data().unwrap();
+        let alpha = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+        assert!(alpha(32, 32) > 120, "puff core too faint: {}", alpha(32, 32));
+        assert_eq!(alpha(1, 1), 0, "the puff must not bleed into the corner");
+    }
+
+    /// Fraction of a small canvas an effect actually paints.
+    fn lit_fraction(s: &FxState, w: i32, h: i32) -> f64 {
+        let mut surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w, h).unwrap();
+        {
+            let cr = gtk::cairo::Context::new(&surf).unwrap();
+            s.paint(&cr, w as f64, h as f64);
+        }
+        let stride = surf.stride() as usize;
+        let data = surf.data().unwrap();
+        let mut lit = 0usize;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                if data[y * stride + x * 4 + 3] > 4 {
+                    lit += 1;
+                }
+            }
+        }
+        lit as f64 / (w * h) as f64
+    }
+
+    /// The regression this guards: rain and snow used to cover well under 1%
+    /// of the window at a quarter alpha, so they were invisible on screen even
+    /// while the animation happily ran. An effect nobody can see is a bug.
+    #[test]
+    fn every_effect_is_visible() {
+        for effect in [
+            Effect::Stars,
+            Effect::Clouds,
+            Effect::Rain,
+            Effect::Thunder,
+            Effect::Snow,
+            Effect::Fog,
+        ] {
+            let mut s = state(effect);
+            s.seed();
+            let lit = lit_fraction(&s, 400, 300);
+            assert!(
+                lit > 0.005,
+                "{effect:?} paints only {:.3}% of the window",
+                lit * 100.0
+            );
+        }
+    }
+
+    /// Heavier than the background field, and thick enough to read as water.
+    #[test]
+    fn rain_paints_more_than_specks() {
+        let mut s = state(Effect::Rain);
+        s.seed();
+        assert!(s.particles.len() >= 200, "rain should be a downpour");
+        assert!(
+            s.particles.iter().any(|p| p.drift > 1.5 && p.alpha > 0.3),
+            "rain needs near-window streaks with some weight to them"
+        );
+        assert!(lit_fraction(&s, 400, 300) > 0.01, "rain is too faint");
+    }
+
+    /// Thinning the field for drizzle must not thin it into nothing.
+    #[test]
+    fn light_drizzle_is_still_rain() {
+        let mut s = state(Effect::Rain);
+        s.intensity = 0.1;
+        s.seed();
+        let mut downpour = state(Effect::Rain);
+        downpour.seed();
+        let heavy = lit_fraction(&downpour, 400, 300);
+        let drizzle = lit_fraction(&s, 400, 300);
+        assert!(
+            drizzle < heavy * 0.8,
+            "drizzle ({drizzle:.4}) should be lighter than a downpour ({heavy:.4})"
+        );
+        assert!(
+            drizzle > 0.005,
+            "drizzle paints only {:.3}% of the window",
+            drizzle * 100.0
+        );
+    }
+
+    /// Cost contract: nearly-static effects repaint far less often than
+    /// falling precipitation, and an idle field never repaints at all.
+    #[test]
+    fn frame_cadence_matches_motion() {
+        assert!(frame_interval(Effect::Stars) > frame_interval(Effect::Rain));
+        assert!(frame_interval(Effect::Clouds) > frame_interval(Effect::Rain));
+        assert!(frame_interval(Effect::Fog) > frame_interval(Effect::Snow));
+        assert_eq!(frame_interval(Effect::None), u32::MAX);
+    }
+}

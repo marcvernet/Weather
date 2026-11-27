@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/com/github/marcvernet/Weather">
+    <file>style/style.css</file>
+    <file>icons/weather-clear-day.svg</file>
+    <file>icons/weather-clear-night.svg</file>
+    <file>icons/weather-cloudy-day.svg</file>
+    <file>icons/weather-cloudy-night.svg</file>
+    <file>icons/weather-few-clouds-day.svg</file>
+    <file>icons/weather-few-clouds-night.svg</file>
+    <file>icons/weather-overcast.svg</file>
+    <file>icons/weather-rain.svg</file>
+    <file>icons/weather-drizzle.svg</file>
+    <file>icons/weather-snow.svg</file>
+    <file>icons/weather-thunder.svg</file>
+    <file>icons/weather-fog.svg</file>
+    <file>icons/pick-conditions.svg</file>
+    <file>icons/pick-precipitation.svg</file>
+    <file>icons/pick-wind.svg</file>
+    <file>icons/pick-snow.svg</file>
+    <file>moon/moon.jpg</file>
+  </gresource>
+</gresources>

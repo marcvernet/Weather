@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <g fill="#c3cfdd">
+    <circle cx="24" cy="22" r="9"/>
+    <circle cx="38" cy="18" r="11.5"/>
+  </g>
+  <g fill="#eef3f9">
+    <circle cx="25" cy="36" r="10.5"/>
+    <circle cx="40" cy="31" r="13.5"/>
+    <rect x="15" y="36" width="37" height="10.5" rx="5.2"/>
+  </g>
+  <g stroke="#eaf6ff" stroke-width="2.2" stroke-linecap="round">
+    <g transform="translate(22,52)">
+      <line x1="-4" y1="0" x2="4" y2="0"/><line x1="0" y1="-4" x2="0" y2="4"/>
+      <line x1="-2.8" y1="-2.8" x2="2.8" y2="2.8"/><line x1="-2.8" y1="2.8" x2="2.8" y2="-2.8"/>
+    </g>
+    <g transform="translate(34,56)">
+      <line x1="-3.4" y1="0" x2="3.4" y2="0"/><line x1="0" y1="-3.4" x2="0" y2="3.4"/>
+      <line x1="-2.4" y1="-2.4" x2="2.4" y2="2.4"/><line x1="-2.4" y1="2.4" x2="2.4" y2="-2.4"/>
+    </g>
+    <g transform="translate(45,52)">
+      <line x1="-4" y1="0" x2="4" y2="0"/><line x1="0" y1="-4" x2="0" y2="4"/>
+      <line x1="-2.8" y1="-2.8" x2="2.8" y2="2.8"/><line x1="-2.8" y1="2.8" x2="2.8" y2="-2.8"/>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,15 @@
+target/
+builddir/
+.flatpak-builder/
+
+# crate sources for the offline cargo dev flow — regenerated from Cargo.lock
+# by ./install.sh (the Flatpak build gets its crates from the manifest instead)
+/vendor/
+.cargo/vendor-stamp
+/.vendor-scratch/
+/.target-installer-stash/
+/.vendor-installer-stash/
+
+
+# stray export from icon development
+/weather-clear-day.svg

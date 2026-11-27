@@ -1,0 +1,3615 @@
+//! Main application window: Apple-Weather-style layout on top of an
+//! animated, condition-aware gradient background.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use adw::prelude::*;
+
+use crate::api::{self, Forecast, Location, Theme};
+use crate::config::Config;
+
+// ---------------------------------------------------------------------------
+// Per-location page
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HourlyMode {
+    Conditions,
+    Precipitation,
+    Wind,
+}
+
+/// Which detail dialog to open when a glass card is tapped.
+#[derive(Clone, Copy)]
+enum CardKind {
+    FeelsLike,
+    Uv,
+    AirQuality,
+    Wind,
+    Humidity,
+    Pressure,
+    Visibility,
+    DewPoint,
+    Sun,
+    Moon,
+    Rain,
+}
+
+impl CardKind {
+    fn title(self) -> &'static str {
+        match self {
+            CardKind::FeelsLike => "Feels Like",
+            CardKind::Uv => "UV Index",
+            CardKind::AirQuality => "Air Quality",
+            CardKind::Wind => "Wind",
+            CardKind::Humidity => "Humidity",
+            CardKind::Pressure => "Pressure",
+            CardKind::Visibility => "Visibility",
+            CardKind::DewPoint => "Dew Point",
+            CardKind::Sun => "Sun",
+            CardKind::Moon => "Moon",
+            CardKind::Rain => "Chance of Rain",
+        }
+    }
+
+    /// For the WEATHER_TEST_DETAIL preview hook.
+    fn from_name(s: &str) -> Option<CardKind> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "feels" | "feelslike" | "feels-like" => CardKind::FeelsLike,
+            "uv" => CardKind::Uv,
+            "air" | "airquality" | "aqi" => CardKind::AirQuality,
+            "wind" => CardKind::Wind,
+            "humidity" => CardKind::Humidity,
+            "pressure" => CardKind::Pressure,
+            "visibility" => CardKind::Visibility,
+            "dew" | "dewpoint" | "dew-point" => CardKind::DewPoint,
+            "sun" => CardKind::Sun,
+            "moon" => CardKind::Moon,
+            "rain" => CardKind::Rain,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct WeatherPage {
+    pub location: Location,
+    pub root: gtk::Box,
+    loading_box: gtk::Box,
+    error_label: gtk::Label,
+    scrolled: gtk::ScrolledWindow,
+}
+
+impl WeatherPage {
+    fn new(location: Location) -> Self {
+        let loading_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .valign(gtk::Align::Center)
+            .halign(gtk::Align::Center)
+            .vexpand(true)
+            .build();
+        let spinner = gtk::Spinner::builder().spinning(true).build();
+        spinner.set_size_request(28, 28);
+        let loading_label = gtk::Label::builder()
+            .label("Loading weather…")
+            .css_classes(["loading-label"])
+            .build();
+        loading_box.append(&spinner);
+        loading_box.append(&loading_label);
+        loading_box.set_visible(false);
+
+        let error_label = gtk::Label::builder()
+            .label("Couldn't load the weather.\nPress the refresh button to try again.")
+            .justify(gtk::Justification::Center)
+            .css_classes(["loading-label"])
+            .valign(gtk::Align::Center)
+            .vexpand(true)
+            .build();
+        error_label.set_visible(false);
+
+        let scrolled = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
+        let root = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        // The stylesheet paints everything under .weather-page white; without
+        // this class the labels that have no explicit colour (hourly times and
+        // temperatures, day names, card values) fall back to the theme
+        // foreground and turn black in a light desktop session.
+        root.add_css_class("weather-page");
+        root.append(&loading_box);
+        root.append(&error_label);
+        root.append(&scrolled);
+
+        Self {
+            location,
+            root,
+            loading_box,
+            error_label,
+            scrolled,
+        }
+    }
+
+    fn show_loading(&self) {
+        self.loading_box.set_visible(true);
+        self.error_label.set_visible(false);
+        self.scrolled.set_visible(false);
+    }
+
+    fn show_error(&self) {
+        self.loading_box.set_visible(false);
+        self.error_label.set_visible(true);
+        self.scrolled.set_visible(false);
+    }
+
+    fn show_content(&self) {
+        self.loading_box.set_visible(false);
+        self.error_label.set_visible(false);
+        self.scrolled.set_visible(true);
+    }
+
+    fn set_content(&self, content: &impl IsA<gtk::Widget>) {
+        self.scrolled.set_child(None::<&gtk::Widget>);
+        self.scrolled.set_child(Some(content));
+        self.show_content();
+    }
+}
+
+fn clear_box(box_: &gtk::Box) {
+    while let Some(c) = box_.first_child() {
+        box_.remove(&c);
+    }
+}
+
+/// Run a blocking closure on a worker thread and deliver the result on the
+/// main context via a lightweight poll timer.
+fn spawn_task<T, F, C>(f: F, on_done: C)
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    C: FnOnce(T) + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    let cb = Rc::new(RefCell::new(Some(on_done)));
+    glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+        match rx.try_recv() {
+            Ok(v) => {
+                if let Some(cb) = cb.borrow_mut().take() {
+                    cb(v);
+                }
+                glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            Err(_) => glib::ControlFlow::Continue,
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Window state
+// ---------------------------------------------------------------------------
+
+pub struct WeatherWindow {
+    window: adw::ApplicationWindow,
+    title_label: gtk::Label,
+    carousel: adw::Carousel,
+    bg: [gtk::Box; 2],
+    bg_stack: gtk::Stack,
+    bg_slot: Rc<RefCell<usize>>,
+    fx: crate::fx::WeatherFx,
+    pages: Rc<RefCell<HashMap<String, WeatherPage>>>,
+    order: Rc<RefCell<Vec<String>>>,
+    unit: Rc<RefCell<String>>,
+    cache: Rc<RefCell<HashMap<String, Forecast>>>,
+    loading: Rc<RefCell<HashSet<String>>>,
+    /// Bumped whenever the cache is invalidated wholesale (a unit switch).
+    /// Fetches started before the bump carry the old unit, so their results
+    /// are dropped instead of clobbering the freshly reloaded pages.
+    gen: Rc<Cell<u64>>,
+    /// Set once the initial page has been restored; until then page-changed
+    /// signals from startup must not overwrite the remembered location.
+    restored: Rc<Cell<bool>>,
+    /// Instant of the last startup restore. Page changes in the moments right
+    /// after it are the carousel settling, not the user navigating, and must
+    /// not overwrite the remembered location (a stray page-0 event used to
+    /// write "home" over the city we had just restored).
+    settled_at: Rc<RefCell<Option<std::time::Instant>>>,
+    config: Rc<RefCell<Config>>,
+    saved_box: gtk::Box,
+    pub(crate) results_box: gtk::Box,
+    pub(crate) search_entry: gtk::SearchEntry,
+    split: adw::OverlaySplitView,
+    search_pending: Rc<RefCell<Option<glib::SourceId>>>,
+    hourly_mode: Rc<RefCell<HourlyMode>>,
+    daily_rebuild: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+}
+
+impl WeatherWindow {
+    pub fn new(app: &adw::Application) -> Rc<WeatherWindow> {
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            // A desktop window, wide enough to keep the location sidebar
+            // pinned; 430 px (a phone width from the early design) opened as a
+            // narrow strip with the sidebar folded away.
+            .default_width(
+                std::env::var("WEATHER_TEST_WIDTH")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1080),
+            )
+            .default_height(780)
+            .title("Weather")
+            .build();
+        window.add_css_class("weather-window");
+
+        // ----- condition gradient (two layers, crossfaded) -----
+        let bg_a = gtk::Box::builder().css_classes(["weather-bg", "bg-clear-day"]).build();
+        let bg_b = gtk::Box::builder().css_classes(["weather-bg", "bg-clear-day"]).build();
+        let bg_stack = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(900)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        bg_stack.add_named(&bg_a, Some("a"));
+        bg_stack.add_named(&bg_b, Some("b"));
+        bg_stack.set_visible_child_name("a");
+
+        // ----- carousel of location pages -----
+        let carousel = adw::Carousel::builder()
+            .allow_scroll_wheel(false)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
+        // ----- sidebar (search + saved locations), macOS-style -----
+        let search_entry = gtk::SearchEntry::builder()
+            .placeholder_text("Search for a city")
+            .margin_start(10)
+            .margin_end(10)
+            .margin_top(10)
+            .margin_bottom(4)
+            .build();
+        let results_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        let results_scroll = gtk::ScrolledWindow::builder()
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .propagate_natural_height(true)
+            .max_content_height(260)
+            .build();
+        results_scroll.set_child(Some(&results_box));
+
+        let saved_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .margin_start(10)
+            .margin_end(10)
+            .margin_bottom(10)
+            .build();
+        let saved_scroll = gtk::ScrolledWindow::builder()
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .vexpand(true)
+            .build();
+        saved_scroll.set_child(Some(&saved_box));
+
+        let sidebar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .css_classes(["sidebar"])
+            .build();
+        sidebar.append(&search_entry);
+        sidebar.append(&results_scroll);
+        sidebar.append(&gtk::Separator::builder().margin_top(4).margin_bottom(4).build());
+        sidebar.append(
+            &gtk::Label::builder()
+                .label("SAVED")
+                .css_classes(["section-header"])
+                .xalign(0.0)
+                .margin_start(18)
+                .margin_top(4)
+                .build(),
+        );
+        sidebar.append(&saved_scroll);
+
+        let split = adw::OverlaySplitView::builder()
+            .min_sidebar_width(230.0)
+            .max_sidebar_width(300.0)
+            .sidebar(&sidebar)
+            .content(&carousel)
+            .build();
+        // Start collapsed for phone-width; the resize handler decides later.
+        split.set_collapsed(true);
+
+        // The gradient spans the whole window (including behind the header
+        // bar); the transparent toolbar + split view float above it in an
+        // overlay at the window root.
+        let toolbar = adw::ToolbarView::new();
+        toolbar.set_content(Some(&split));
+
+        // ----- header -----
+        let title_label = gtk::Label::builder()
+            .label("Weather")
+            .css_classes(["city-label"])
+            .build();
+
+        let locations_button = gtk::Button::builder()
+            .icon_name("view-list-symbolic")
+            .css_classes(["flat"])
+            .tooltip_text("Show Locations")
+            .action_name("win.locations")
+            .build();
+        let refresh_button = gtk::Button::builder()
+            .icon_name("view-refresh-symbolic")
+            .css_classes(["flat"])
+            .tooltip_text("Refresh")
+            .build();
+
+        let menu = gio::Menu::new();
+        let refresh_section = gio::Menu::new();
+        refresh_section.append(Some("Refresh"), Some("win.refresh"));
+        menu.append_section(None, &refresh_section);
+        let unit_section = gio::Menu::new();
+        unit_section.append(Some("° Celsius"), Some("win.unit::celsius"));
+        unit_section.append(Some("° Fahrenheit"), Some("win.unit::fahrenheit"));
+        menu.append_section(None, &unit_section);
+        let about_section = gio::Menu::new();
+        about_section.append(Some("About Weather"), Some("app.about"));
+        about_section.append(Some("Quit"), Some("app.quit"));
+        menu.append_section(None, &about_section);
+
+        let menu_button = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .menu_model(&menu)
+            .build();
+
+        let header = adw::HeaderBar::builder().build();
+        header.pack_start(&locations_button);
+        header.set_title_widget(Some(&title_label));
+        // AdwHeaderBar renders window controls itself (libadwaita >= 1.6);
+        // do not add a Gtk::WindowControls manually.
+        header.pack_end(&menu_button);
+        header.pack_end(&refresh_button);
+        toolbar.add_top_bar(&header);
+
+        let outer = gtk::Overlay::new();
+        outer.set_child(Some(&bg_stack));
+        // Animated particles sit above the gradient but below the UI; they
+        // are click-through (pass_events) so they never block the widgets.
+        let fx = crate::fx::WeatherFx::new();
+        outer.add_overlay(&fx.area);
+        outer.add_overlay(&toolbar);
+        window.set_content(Some(&outer));
+
+        // ----- assemble state -----
+        let config = Rc::new(RefCell::new(Config::load()));
+        let unit = Rc::new(RefCell::new(config.borrow().unit.clone()));
+        let state = Rc::new(WeatherWindow {
+            window: window.clone(),
+            title_label,
+            carousel,
+            bg: [bg_a, bg_b],
+            bg_stack,
+            bg_slot: Rc::new(RefCell::new(0)),
+            fx: fx.clone(),
+            pages: Rc::new(RefCell::new(HashMap::new())),
+            order: Rc::new(RefCell::new(Vec::new())),
+            unit,
+            cache: Rc::new(RefCell::new(HashMap::new())),
+            loading: Rc::new(RefCell::new(HashSet::new())),
+            gen: Rc::new(Cell::new(0)),
+            restored: Rc::new(Cell::new(false)),
+            settled_at: Rc::new(RefCell::new(None)),
+            config,
+            saved_box,
+            results_box,
+            search_entry: search_entry.clone(),
+            split,
+            search_pending: Rc::new(RefCell::new(None)),
+            hourly_mode: Rc::new(RefCell::new(HourlyMode::Conditions)),
+            daily_rebuild: Rc::new(RefCell::new(None)),
+        });
+
+        state.setup_actions();
+        state.setup_signals(&search_entry, &refresh_button);
+
+        // Responsive breakpoint: wide window keeps the sidebar pinned;
+        // phone-width collapses it to a toggled overlay. GTK4 exposes no
+        // resize signal, so poll the surface size (no-op when unchanged).
+        let st = state.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(300), move || {
+            if let Some(surface) = st.window.surface() {
+                st.split.set_collapsed(surface.width() < 700);
+            }
+            glib::ControlFlow::Continue
+        });
+
+        // ----- initial locations -----
+        let initial: Vec<Location> = state.config.borrow().locations.clone();
+        if initial.is_empty() {
+            state.detect_and_seed();
+        } else {
+            for loc in initial {
+                state.add_page(loc, false);
+            }
+            // Open on the page the user was looking at last time, not always
+            // the first. The flag is raised only after the jump, so this
+            // initial page change is not mistaken for user navigation.
+            state.update_saved_list();
+            // Open on the page the user was looking at last time. Deferred to
+            // the window's map signal: AdwCarousel ignores scroll_to while
+            // unmapped, and the queued page-0 event that follows would then
+            // overwrite the remembered city with the first one. The restored
+            // flag gates persistence until this has actually happened.
+            let st3 = state.clone();
+            state.window.connect_map(move |_| {
+                if st3.restored.get() {
+                    return; // re-map after unmap: nothing to do
+                }
+                if std::env::var("WEATHER_TEST_DUMP").is_ok() {
+                    eprintln!("[test] window mapped, restoring last page");
+                }
+                st3.restore_last_page();
+                st3.restored.set(true);
+                st3.update_saved_list();
+                st3.update_title();
+            });
+            // Debug hook: jump to a location later, to exercise the
+            // settle-and-remember path (pairs with WEATHER_TEST_DUMP).
+            if let Ok(id) = std::env::var("WEATHER_TEST_SELECT") {
+                let st2 = state.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(6_000), move || {
+                    eprintln!("[test] selecting {id}");
+                    st2.select_location(&id);
+                });
+            }
+        }
+        state.window.present();
+        state
+    }
+
+    /// Re-focus the window when the app is launched again from the shell.
+    pub fn present(&self) {
+        self.window.present();
+    }
+
+    // -- actions & signals --------------------------------------------------
+
+    fn setup_actions(self: &Rc<Self>) {
+        let st = self.clone();
+        let refresh = gio::SimpleAction::new("refresh", None);
+        refresh.connect_activate(move |_, _| {
+            st.refresh_current();
+        });
+        self.window.add_action(&refresh);
+
+        let st = self.clone();
+        let unit_action = gio::SimpleAction::new_stateful(
+            "unit",
+            Some(&glib::VariantTy::STRING),
+            &st.unit.borrow().clone().to_variant(),
+        );
+        unit_action.connect_activate(move |action, value| {
+            let Some(v) = value.and_then(|v| v.str().map(|s| s.to_string())) else {
+                return;
+            };
+            // The menu draws its radio from the action's state, and a
+            // SimpleAction never changes that state by itself: without this
+            // the tick stays on whichever unit the app started with.
+            action.set_state(&v.clone().to_variant());
+            if *st.unit.borrow() == v {
+                return;
+            }
+            *st.unit.borrow_mut() = v.clone();
+            st.config.borrow_mut().unit = v.clone();
+            st.config.borrow().save();
+            st.reload_all();
+        });
+        self.window.add_action(&unit_action);
+
+        // Debug hook: switch to the given unit and report the action state,
+        // which is what the menu draws its radio from. A stateful action left
+        // untouched keeps the tick on whichever entry the app started with.
+        if let Ok(want) = std::env::var("WEATHER_TEST_UNIT") {
+            let act = unit_action.clone();
+            let st2 = self.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(4_000), move || {
+                act.activate(Some(&want.as_str().to_variant()));
+                eprintln!(
+                    "[test] unit -> {want} state={:?} unit={:?}",
+                    act.state().and_then(|v| v.str().map(|s| s.to_string())),
+                    *st2.unit.borrow(),
+                );
+            });
+        }
+
+        let st = self.clone();
+        let locations = gio::SimpleAction::new("locations", None);
+        locations.connect_activate(move |_, _| {
+            st.split.set_show_sidebar(!st.split.shows_sidebar());
+        });
+        self.window.add_action(&locations);
+
+        // App-level actions
+        let win = self.window.clone();
+        let about = gio::SimpleAction::new("about", None);
+        // One About window at a time: re-activating the menu item raises the
+        // existing one instead of stacking another on top of it.
+        let shown: Rc<RefCell<Option<glib::WeakRef<adw::AboutWindow>>>> =
+            Rc::new(RefCell::new(None));
+        about.connect_activate(move |_, _| {
+            if let Some(existing) = shown.borrow().as_ref().and_then(|w| w.upgrade()) {
+                existing.present();
+                return;
+            }
+            // AdwAboutWindow, not GtkAboutDialog: this is a libadwaita app, and
+            // every fact here is a real builder method rather than a property
+            // name spelled by hand (an unknown one used to abort the app).
+            let dialog = adw::AboutWindow::builder()
+                .transient_for(&win)
+                .modal(true)
+                .application_name("Weather")
+                .application_icon("com.github.marcvernet.Weather")
+                .version(env!("CARGO_PKG_VERSION"))
+                .comments("Beautiful weather forecasts, in the style of Apple Weather.\n\nForecast & air-quality data by Open-Meteo.com. Location by ipwho.is.")
+                .developer_name("Marc Vernet")
+                .developers(["Marc Vernet"])
+                .copyright("Copyright © 2026 Marc Vernet")
+                .license_type(gtk::License::MitX11)
+                .website("https://github.com/marcvernet/Weather")
+                .issue_url("https://github.com/marcvernet/Weather/issues")
+                .build();
+            let handle = glib::WeakRef::<adw::AboutWindow>::new();
+            handle.set(Some(&dialog));
+            *shown.borrow_mut() = Some(handle);
+            dialog.present();
+        });
+        self.window.application().unwrap().add_action(&about);
+
+        let win = self.window.clone();
+        let quit = gio::SimpleAction::new("quit", None);
+        quit.connect_activate(move |_, _| {
+            win.close();
+        });
+        self.window.application().unwrap().add_action(&quit);
+    }
+
+    fn setup_signals(
+        self: &Rc<Self>,
+        search_entry: &gtk::SearchEntry,
+        refresh_button: &gtk::Button,
+    ) {
+        let st = self.clone();
+        self.carousel.connect_page_changed(move |_carousel, _position| {
+            st.update_title();
+            st.update_saved_list();
+            if let Some(id) = st.current_id() {
+                st.ensure_loaded(&id);
+            }
+            // Remember where the user landed, but wait for the swipe to settle
+            // so flinging past three cities stores only the one you stop on.
+            if st.restored.get() {
+                let st2 = st.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+                    st2.remember_current_page(false);
+                });
+            }
+        });
+
+        let st = self.clone();
+        refresh_button.connect_clicked(move |_| {
+            st.refresh_current();
+        });
+
+        // Flush the visible page to disk on quit, in case a swipe is still
+        // inside the settle debounce above.
+        let st = self.clone();
+        self.window.connect_close_request(move |_| {
+            st.remember_current_page(true);
+            glib::Propagation::Proceed
+        });
+
+        let st = self.clone();
+        search_entry.connect_changed(move |e| {
+            let text = e.text().to_string();
+            if let Some(id) = st.search_pending.borrow_mut().take() {
+                // The one-shot timer may already have fired; removing a dead
+                // source id panics. Look it up first and destroy it safely.
+                if let Some(src) = glib::MainContext::default().find_source_by_id(&id) {
+                    src.destroy();
+                }
+            }
+            let st2 = st.clone();
+            let id = glib::timeout_add_local_once(
+                std::time::Duration::from_millis(350),
+                move || {
+                    st2.run_search(&text);
+                },
+            );
+            *st.search_pending.borrow_mut() = Some(id);
+        });
+    }
+
+    // -- location management -------------------------------------------------
+
+    fn detect_and_seed(self: &Rc<Self>) {
+        let seed = Location {
+            id: "seed-san-francisco".into(),
+            name: "San Francisco".into(),
+            admin: Some("California".into()),
+            country: Some("United States".into()),
+            latitude: 37.7749,
+            longitude: -122.4194,
+            is_home: false,
+        };
+        self.add_page(seed, false);
+        self.update_saved_list();
+
+        if self.config.borrow().geo_declined {
+            return;
+        }
+        let st = self.clone();
+        spawn_task(
+            || api::detect_my_location(),
+            move |loc: Option<Location>| {
+                if let Some(loc) = loc {
+                    let exists = st.order.borrow().iter().any(|id| id == "home");
+                    if !exists {
+                        st.insert_page(0, loc.clone());
+                        {
+                            let mut cfg = st.config.borrow_mut();
+                            cfg.locations.insert(0, loc);
+                        }
+                        st.config.borrow().save();
+                        st.update_title();
+                        st.update_saved_list();
+                    }
+                }
+            },
+        );
+    }
+
+    fn add_page(self: &Rc<Self>, loc: Location, select: bool) {
+        let id = loc.id.clone();
+        if self.pages.borrow().contains_key(&id) {
+            if select {
+                self.select_location(&id);
+            }
+            return;
+        }
+        let page = WeatherPage::new(loc.clone());
+        self.pages.borrow_mut().insert(id.clone(), page.clone());
+        self.order.borrow_mut().push(id.clone());
+        self.carousel.append(&page.root);
+        if select {
+            self.carousel.scroll_to(&page.root, true);
+        }
+        self.ensure_loaded(&id);
+        self.update_title();
+    }
+
+    fn insert_page(self: &Rc<Self>, position: usize, loc: Location) {
+        let id = loc.id.clone();
+        let page = WeatherPage::new(loc.clone());
+        self.pages.borrow_mut().insert(id.clone(), page.clone());
+        let idx = position.min(self.order.borrow().len());
+        self.order.borrow_mut().insert(idx, id.clone());
+        self.carousel.insert(&page.root, idx as i32);
+        self.ensure_loaded(&id);
+    }
+
+    fn remove_location(self: &Rc<Self>, id: &str) {
+        if id == "home" {
+            // The geolocated city is not removable — its sidebar button is a
+            // refresh, and deleting it would only have the detector put it
+            // straight back on the next start.
+            return;
+        }
+        if self.order.borrow().len() <= 1 {
+            return; // always keep at least one location
+        }
+        let Some(page) = self.pages.borrow().get(id).cloned() else { return };
+        self.carousel.remove(&page.root);
+        self.pages.borrow_mut().remove(id);
+        self.cache.borrow_mut().remove(id);
+        self.loading.borrow_mut().remove(id);
+        // NOTE: compute `position` outside the `if let`. In edition 2021 the
+        // temporary from the scrutinee (`self.order.borrow()`) lives until the
+        // end of the whole `if let` statement — including its body — so the
+        // borrow_mut() below used to trip "RefCell already borrowed" and abort.
+        let position = self.order.borrow().iter().position(|x| x == id);
+        if let Some(i) = position {
+            self.order.borrow_mut().remove(i);
+        }
+        {
+            let mut cfg = self.config.borrow_mut();
+            cfg.locations.retain(|l| l.id != id);
+            // Defensive: the list should never be without a home. (The
+            // geolocated one cannot be deleted, so this only matters for
+            // configs that somehow lack an is_home entry.)
+            if !cfg.locations.iter().any(|l| l.is_home) {
+                if let Some(first) = cfg.locations.first_mut() {
+                    first.is_home = true;
+                }
+            }
+        }
+        self.config.borrow().save();
+        self.update_saved_list();
+        self.update_title();
+    }
+
+    fn add_search_result(self: &Rc<Self>, place: api::PlaceResult) {
+        let id = format!("{:.4},{:.4}", place.latitude, place.longitude);
+        let loc = Location {
+            id: id.clone(),
+            name: place.name.clone(),
+            admin: place.admin1.clone(),
+            country: place.country.clone(),
+            latitude: place.latitude,
+            longitude: place.longitude,
+            is_home: false,
+        };
+        {
+            let mut cfg = self.config.borrow_mut();
+            if !cfg.locations.iter().any(|l| l.id == id) {
+                cfg.locations.push(loc.clone());
+            }
+        }
+        self.config.borrow().save();
+        self.add_page(loc, true);
+        self.update_saved_list();
+        clear_box(&self.results_box);
+        self.search_entry.set_text("");
+        if self.split.is_collapsed() {
+            self.split.set_show_sidebar(false);
+        }
+    }
+
+    /// Scroll the carousel to the page that was visible when the app last
+    /// closed. Falls back to home, then the first location, if the remembered
+    /// id no longer exists (it was removed, or the config predates the field).
+    fn restore_last_page(self: &Rc<Self>) {
+        let want = self.config.borrow().last_location.clone();
+        let target = want
+            .as_deref()
+            .filter(|id| self.pages.borrow().contains_key(*id))
+            .map(|s| s.to_string())
+            .or_else(|| {
+                let cfg = self.config.borrow();
+                cfg.locations
+                    .iter()
+                    .find(|l| l.is_home)
+                    .map(|l| l.id.clone())
+                    .or_else(|| cfg.locations.first().map(|l| l.id.clone()))
+            });
+        if let Some(id) = target {
+            if let Some(page) = self.pages.borrow().get(&id).cloned() {
+                // animate = false: the window is not visible yet, so this is
+                // the initial position, not a navigation the user should watch.
+                self.carousel.scroll_to(&page.root, false);
+                self.ensure_loaded(&id);
+                *self.settled_at.borrow_mut() = Some(std::time::Instant::now());
+                // AdwCarousel applies an unanimated scroll on the next frame,
+                // and a layout change landing in that gap (pages swapping
+                // spinner→content, which is exactly what happens at startup)
+                // can drop it. Re-assert a couple of times until settled.
+                for delay in [150u64, 450] {
+                    let carousel = self.carousel.clone();
+                    let root = page.root.clone();
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(delay), move || {
+                        carousel.scroll_to(&root, false);
+                    });
+                }
+                if std::env::var("WEATHER_TEST_DUMP").is_ok() {
+                    eprintln!(
+                        "[test] restored to {id}, position={}",
+                        self.carousel.position()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Persist the page currently on screen so the next start reopens here.
+    /// `force` (used at shutdown) bypasses the settle guard.
+    fn remember_current_page(self: &Rc<Self>, force: bool) {
+        // Ignore the carousel settling after the startup restore — a stray
+        // page-0 event used to write "home" over the city just restored.
+        if !force {
+            if let Some(at) = *self.settled_at.borrow() {
+                if at.elapsed() < std::time::Duration::from_millis(1_200) {
+                    return;
+                }
+            }
+        }
+        if let Some(id) = self.current_id() {
+            if self.config.borrow().last_location.as_deref() != Some(id.as_str()) {
+                self.config.borrow_mut().last_location = Some(id);
+                self.config.borrow().save();
+            }
+        }
+    }
+
+    fn select_location(self: &Rc<Self>, id: &str) {
+        if let Some(page) = self.pages.borrow().get(id) {
+            self.carousel.scroll_to(&page.root, true);
+            self.ensure_loaded(id);
+        }
+        // Close the overlay sidebar on phone-width after picking a city.
+        if self.split.is_collapsed() {
+            self.split.set_show_sidebar(false);
+        }
+    }
+
+    fn current_id(&self) -> Option<String> {
+        let pos = self.carousel.position();
+        self.order.borrow().get(pos as usize).cloned()
+    }
+
+    fn update_title(&self) {
+        if let Some(id) = self.current_id() {
+            if let Some(page) = self.pages.borrow().get(&id) {
+                self.title_label.set_text(&page.location.name);
+                return;
+            }
+        }
+        self.title_label.set_text("Weather");
+    }
+
+    /// Debug: print widget allocations (used by the WEATHER_TEST_DUMP hook).
+    pub(crate) fn test_dump(&self) {
+        let w = self.window.surface().map(|s| s.width()).unwrap_or(-1);
+        let ca = self.carousel.allocation();
+        eprintln!(
+            "[test] window width {w}, carousel {}x{}, collapsed={} shows={} position={}",
+            ca.width(),
+            ca.height(),
+            self.split.is_collapsed(),
+            self.split.shows_sidebar(),
+            self.carousel.position(),
+        );
+        for id in self.order.borrow().iter() {
+            if let Some(page) = self.pages.borrow().get(id) {
+                let a = page.root.allocation();
+                eprintln!("[test]   page {id}: {}x{}", a.width(), a.height());
+            }
+        }
+    }
+
+    // -- fetching -------------------------------------------------------------
+
+    fn ensure_loaded(self: &Rc<Self>, id: &str) {
+        if self.loading.borrow().contains(id) {
+            return;
+        }
+        let cached = self.cache.borrow().get(id).cloned();
+        if let Some(fc) = cached {
+            if let Some(page) = self.pages.borrow().get(id) {
+                self.populate(page, &fc);
+            }
+            return;
+        }
+        self.load(id);
+    }
+
+    fn load(self: &Rc<Self>, id: &str) {
+        let Some(page) = self.pages.borrow().get(id).cloned() else { return };
+        page.show_loading();
+        self.loading.borrow_mut().insert(id.to_string());
+        let my_gen = self.gen.get();
+        let loc = page.location.clone();
+        let unit = self.unit.borrow().clone();
+        let st = self.clone();
+        let id2 = id.to_string();
+        spawn_task(
+            move || api::fetch_forecast(loc.latitude, loc.longitude, &unit),
+            move |res: api::ApiResult<Forecast>| {
+                // The cache was invalidated (unit switch) after this fetch
+                // started, so its data is in the old unit — drop it.
+                if st.gen.get() != my_gen {
+                    return;
+                }
+                st.loading.borrow_mut().remove(&id2);
+                match res {
+                    Ok(fc) => {
+                        st.cache.borrow_mut().insert(id2.clone(), fc.clone());
+                        // Populate whenever it lands — adjacent carousel pages
+                        // are visible on wide windows and must not spin forever.
+                        if let Some(page) = st.pages.borrow().get(&id2) {
+                            st.populate(page, &fc);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("weather: fetch failed for {id2}: {e}");
+                        if let Some(page) = st.pages.borrow().get(&id2) {
+                            page.show_error();
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    fn refresh_current(self: &Rc<Self>) {
+        if let Some(id) = self.current_id() {
+            self.refresh_location(&id);
+        }
+    }
+
+    /// Drop the cached forecast for one location and fetch it again. Used by
+    /// the header refresh and the home row's refresh button.
+    fn refresh_location(self: &Rc<Self>, id: &str) {
+        if !self.pages.borrow().contains_key(id) {
+            return;
+        }
+        self.cache.borrow_mut().remove(id);
+        self.load(id);
+    }
+
+    fn reload_all(self: &Rc<Self>) {
+        // Invalidate every in-flight fetch (they carry the old unit), then
+        // reload only the page on screen — the others re-fetch lazily as they
+        // are visited, instead of firing a burst that trips the API's rate
+        // limit.
+        self.gen.set(self.gen.get() + 1);
+        self.cache.borrow_mut().clear();
+        self.loading.borrow_mut().clear();
+        if let Some(id) = self.current_id() {
+            self.load(&id);
+        }
+    }
+
+    // -- background -----------------------------------------------------------
+
+    fn set_bg(&self, theme: Theme, intensity: f64) {
+        let mut slot = self.bg_slot.borrow_mut();
+        let next = 1 - *slot;
+        let widget = &self.bg[next];
+        for class in widget.css_classes() {
+            let s = class.as_str();
+            if s.starts_with("bg-") {
+                widget.remove_css_class(s);
+            }
+        }
+        widget.add_css_class(theme.css_class());
+        self.bg_stack.set_visible_child(widget);
+        *slot = next;
+        self.fx.set_sky(theme, intensity);
+    }
+
+    // -- search & lists ---------------------------------------------------------
+
+    pub(crate) fn run_search(self: &Rc<Self>, query: &str) {
+        clear_box(&self.results_box);
+        if query.trim().is_empty() {
+            return;
+        }
+        let q = query.trim().to_string();
+        let st = self.clone();
+        spawn_task(
+            move || api::search_places(&q),
+            move |res: api::ApiResult<Vec<api::PlaceResult>>| {
+                clear_box(&st.results_box);
+                if let Ok(results) = res {
+                    for place in results {
+                        let subtitle = {
+                            let mut parts: Vec<String> = Vec::new();
+                            if let Some(a) = place.admin1.as_ref().filter(|s| !s.is_empty()) {
+                                parts.push(a.clone());
+                            }
+                            if let Some(c) = place.country.as_ref().filter(|s| !s.is_empty()) {
+                                parts.push(c.clone());
+                            }
+                            parts.join(", ")
+                        };
+                        let row = Self::menu_row("system-search-symbolic", &place.name, &subtitle);
+                        let st2 = st.clone();
+                        row.connect_clicked(move |_| {
+                            st2.add_search_result(place.clone());
+                        });
+                        st.results_box.append(&row);
+                    }
+                }
+            },
+        );
+    }
+
+    fn update_saved_list(self: &Rc<Self>) {
+        clear_box(&self.saved_box);
+        let current = self.current_id();
+        // The pin follows the config, so deleting home moves it at once
+        // instead of waiting for the next start.
+        let home_id = self
+            .config
+            .borrow()
+            .locations
+            .iter()
+            .find(|l| l.is_home)
+            .map(|l| l.id.clone());
+        let order = self.order.borrow().clone();
+        let count = order.len();
+        // Debug hook: WEATHER_TEST_DELETE=<row> fires that row's real
+        // delete-button click after a moment, to exercise the removal path.
+        let del_target: Option<usize> =
+            std::env::var("WEATHER_TEST_DELETE").ok().and_then(|s| s.trim().parse().ok());
+        thread_local! {
+            static DEL_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static REFRESH_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        for (idx, id) in order.into_iter().enumerate() {
+            let Some(page) = self.pages.borrow().get(&id).cloned() else { continue };
+            let loc = page.location.clone();
+            let is_current = current.as_deref() == Some(id.as_str());
+            let icon = if is_current {
+                "object-select-symbolic"
+            } else if loc.is_home || home_id.as_deref() == Some(id.as_str()) {
+                "mark-location-symbolic"
+            } else {
+                "globe-symbolic"
+            };
+            let row_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .valign(gtk::Align::Center)
+                .build();
+            if is_current {
+                row_box.add_css_class("sidebar-row-selected");
+            }
+            let row = Self::menu_row(icon, &loc.name, &loc.subtitle());
+            row.set_hexpand(true);
+            let st = self.clone();
+            let id2 = id.clone();
+            row.connect_clicked(move |_| {
+                st.select_location(&id2);
+            });
+            row_box.append(&row);
+            if id == "home" {
+                // The geolocated city is where you are — deleting it would
+                // only bring it back on the next start, so its button
+                // refreshes instead: re-detects the position and re-fetches.
+                let refresh = gtk::Button::builder()
+                    .icon_name("view-refresh-symbolic")
+                    .css_classes(["flat", "circular"])
+                    .tooltip_text("Refresh")
+                    .valign(gtk::Align::Center)
+                    .margin_start(2)
+                    .margin_end(6)
+                    .build();
+                let st2 = self.clone();
+                refresh.connect_clicked(move |_| {
+                    st2.refresh_location("home");
+                });
+                if std::env::var("WEATHER_TEST_REFRESH_HOME").is_ok() {
+                    REFRESH_ARMED.with(|armed| {
+                        if !armed.get() {
+                            armed.set(true);
+                            let b = refresh.clone();
+                            glib::timeout_add_local_once(
+                                std::time::Duration::from_millis(5_000),
+                                move || {
+                                    eprintln!("[test] emitting home refresh click");
+                                    b.emit_clicked();
+                                },
+                            );
+                        }
+                    });
+                }
+                row_box.append(&refresh);
+            } else if count > 1 {
+                let del = gtk::Button::builder()
+                    .icon_name("edit-delete-symbolic")
+                    .css_classes(["flat", "circular"])
+                    .tooltip_text("Remove")
+                    .valign(gtk::Align::Center)
+                    .margin_start(2)
+                    .margin_end(6)
+                    .build();
+                let st2 = self.clone();
+                let id3 = id.clone();
+                del.connect_clicked(move |_| {
+                    st2.remove_location(&id3);
+                });
+                if del_target == Some(idx) {
+                    DEL_ARMED.with(|armed| {
+                        if !armed.get() {
+                            armed.set(true);
+                            let b = del.clone();
+                            glib::timeout_add_local_once(
+                                std::time::Duration::from_millis(5_000),
+                                move || {
+                                    eprintln!("[test] emitting delete click on row {idx}");
+                                    b.emit_clicked();
+                                },
+                            );
+                        }
+                    });
+                }
+                row_box.append(&del);
+            }
+            self.saved_box.append(&row_box);
+        }
+    }
+
+    fn menu_row(icon: &str, title: &str, subtitle: &str) -> gtk::Button {
+        let box_ = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(10)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        box_.append(&gtk::Image::from_icon_name(icon));
+        let labels = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .hexpand(true)
+            .build();
+        labels.append(
+            &gtk::Label::builder()
+                .label(title)
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build(),
+        );
+        if !subtitle.is_empty() {
+            labels.append(
+                &gtk::Label::builder()
+                    .label(subtitle)
+                    .xalign(0.0)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .css_classes(["dim-label"])
+                    .build(),
+            );
+        }
+        box_.append(&labels);
+        gtk::Button::builder().css_classes(["flat"]).child(&box_).build()
+    }
+
+    // -- page building ------------------------------------------------------------
+
+    fn populate(self: &Rc<Self>, page: &WeatherPage, fc: &Forecast) {
+        let unit = self.unit.borrow().clone();
+        let is_f = unit == "fahrenheit";
+        let current = &fc.current;
+        let is_day = current.is_day == 1;
+        let cond = api::describe(current.weather_code, is_day);
+        // The sky follows the wettest signal around now — the current-hour
+        // row, the hour ahead and the 15-minute series — because
+        // current.weather_code routinely reports "overcast" while the model
+        // has water falling, which left real drizzle with no rain at all.
+        let (sky, intensity) = api::sky_theme(fc, cond.theme);
+        // Only the page on screen owns the sky and the gradient. At startup
+        // every saved location loads at once, and whichever finished last used
+        // to paint its weather behind the city you were actually looking at.
+        if self.current_id().as_deref() == Some(page.location.id.as_str()) {
+            self.set_bg(sky, intensity);
+        }
+
+        let inner = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(16)
+            .margin_start(18)
+            .margin_end(18)
+            .margin_top(6)
+            .margin_bottom(18)
+            .build();
+
+        // ----- header: condition, big temp, hi/lo, big icon -----
+        let header = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .build();
+        let head_text = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(0)
+            .valign(gtk::Align::Start)
+            .build();
+        head_text.append(
+            &gtk::Label::builder()
+                .label(cond.text)
+                .css_classes(["condition-label"])
+                .xalign(0.0)
+                .build(),
+        );
+        head_text.append(
+            &gtk::Label::builder()
+                .label(&format!("{}°", current.temperature_2m.round()))
+                .css_classes(["current-temp"])
+                .xalign(0.0)
+                .build(),
+        );
+        let hi = fc.daily.temperature_2m_max.first().copied().unwrap_or(current.temperature_2m);
+        let lo = fc.daily.temperature_2m_min.first().copied().unwrap_or(current.temperature_2m);
+        head_text.append(
+            &gtk::Label::builder()
+                .label(&format!("H:{}°  L:{}°", hi.round(), lo.round()))
+                .css_classes(["hilo-label", "dim"])
+                .xalign(0.0)
+                .build(),
+        );
+        let big_icon = gtk::Image::from_resource(&api::icon_resource(current.weather_code, is_day));
+        big_icon.set_pixel_size(110);
+        big_icon.set_valign(gtk::Align::Start);
+        big_icon.set_margin_top(18);
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        header.append(&head_text);
+        header.append(&spacer);
+        header.append(&big_icon);
+        inner.append(&header);
+
+        let start = self.hourly_start_index(fc);
+
+        // ----- Precipitation forecast banner (15-minute series) -----
+        // Reads like "Rain starting in 45 min", "Snow around 16:30",
+        // "Rain ending in 20 min" and appends "snow above 400 m" when wintry.
+        {
+            let mt = &fc.minutely_15.time;
+            let mp = &fc.minutely_15.precipitation;
+            let mc = &fc.minutely_15.weather_code;
+            let mut parts: Vec<String> = Vec::new();
+            if mt.len() >= 2 && mp.len() == mt.len() {
+                // Align to the first slot at or after "now" (the series is
+                // requested with past_minutes_15=0 but be defensive).
+                let base = fc
+                    .current
+                    .time
+                    .get(0..16)
+                    .and_then(|now| mt.iter().position(|t| t.as_str() >= now))
+                    .unwrap_or(0);
+                let mins_at = |i: usize| -> Option<i64> {
+                    Some(api::iso_minutes(mt.get(i)?)? - api::iso_minutes(mt.get(base)?)?)
+                };
+                let kind = |c: u16| -> &'static str {
+                    if c >= 71 {
+                        "Snow"
+                    } else if (51..=67).contains(&c) {
+                        "Rain"
+                    } else {
+                        "Precipitation"
+                    }
+                };
+                let in_text = |m: i64| -> String {
+                    if m < 60 {
+                        format!("{m} min")
+                    } else if m < 120 {
+                        format!("{m} min")
+                    } else {
+                        format!("{} h {} min", m / 60, m % 60)
+                    }
+                };
+                let raining_now = current.precipitation >= 0.05
+                    || mp.get(base).copied().unwrap_or(0.0) >= 0.05;
+                let horizon = (base + 17).min(mp.len()); // ~4 h ahead
+                if raining_now {
+                    if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] < 0.05) {
+                        if let Some(m) = mins_at(i) {
+                            if m <= 120 {
+                                parts.push(format!(
+                                    "{} ending in {}",
+                                    kind(current.weather_code),
+                                    in_text(m)
+                                ));
+                            }
+                        }
+                    }
+                } else if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] >= 0.1) {
+                    let k = kind(*mc.get(i).unwrap_or(&61));
+                    match mins_at(i) {
+                        Some(m) if m <= 120 => {
+                            parts.push(format!("{} starting in {}", k, in_text(m)))
+                        }
+                        Some(_) => {
+                            parts.push(format!("{} around {}", k, api::fmt_clock(&mt[i])))
+                        }
+                        None => {}
+                    }
+                }
+            }
+            let wintry = matches!(current.weather_code, 71..=77 | 85 | 86)
+                || (current.precipitation >= 0.05 && current.temperature_2m <= 1.0);
+            if wintry {
+                if let Some(h) = fc.hourly.freezing_level_height.get(start).and_then(|v| *v) {
+                    if (100.0..3000.0).contains(&h) {
+                        parts.push(format!("snow above {} m", (h / 50.0).round() * 50.0));
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                inner.append(
+                    &gtk::Label::builder()
+                        .label(&parts.join("  ·  "))
+                        .css_classes(["banner-label"])
+                        .xalign(0.0)
+                        .build(),
+                );
+            }
+        }
+
+        // ----- hourly strip with Conditions / Precipitation / Wind toggle -----
+        let strip_head = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .build();
+        let hourly_title = self.section_label("Hourly Forecast");
+        hourly_title.set_hexpand(true);
+        strip_head.append(&hourly_title);
+        let toggle_group = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .css_classes(["linked", "hourly-toggle"])
+            .margin_end(10)
+            .valign(gtk::Align::Center)
+            .build();
+        let mode_btn = |res: &str| -> gtk::ToggleButton {
+            let b = gtk::ToggleButton::builder().build();
+            let img = gtk::Image::from_resource(res);
+            img.set_pixel_size(15);
+            b.set_child(Some(&img));
+            b.set_tooltip_text(Some(&match res {
+                "/com/github/marcvernet/Weather/icons/pick-precipitation.svg" => "Precipitation",
+                "/com/github/marcvernet/Weather/icons/pick-wind.svg" => "Wind",
+                _ => "Conditions",
+            }));
+            b
+        };
+        let btn_conditions = mode_btn("/com/github/marcvernet/Weather/icons/pick-conditions.svg");
+        let btn_precip = mode_btn("/com/github/marcvernet/Weather/icons/pick-precipitation.svg");
+        let btn_wind = mode_btn("/com/github/marcvernet/Weather/icons/pick-wind.svg");
+        btn_precip.set_group(Some(&btn_conditions));
+        btn_wind.set_group(Some(&btn_conditions));
+        match *self.hourly_mode.borrow() {
+            HourlyMode::Conditions => btn_conditions.set_active(true),
+            HourlyMode::Precipitation => btn_precip.set_active(true),
+            HourlyMode::Wind => btn_wind.set_active(true),
+        }
+        toggle_group.append(&btn_conditions);
+        toggle_group.append(&btn_precip);
+        toggle_group.append(&btn_wind);
+        strip_head.append(&toggle_group);
+        inner.append(&strip_head);
+
+        let hourly_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_width(true)
+            .propagate_natural_height(true)
+            .build();
+        let hourly_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(2)
+            .build();
+
+        // Rebuild the strip cells for the active mode. All the data it needs
+        // is cloned in so the closure can also run from the toggle handlers.
+        let times = fc.hourly.time.clone();
+        let temps = fc.hourly.temperature_2m.clone();
+        let pops = fc.hourly.precipitation_probability.clone();
+        let codes = fc.hourly.weather_code.clone();
+        let days = fc.hourly.is_day.clone();
+        let precs = fc.hourly.precipitation.clone();
+        let wspd = fc.hourly.wind_speed_10m.clone();
+        let wdir = fc.hourly.wind_direction_10m.clone();
+        let mode_cell = self.hourly_mode.clone();
+        let box_for_rebuild = hourly_box.clone();
+        let precip_note = gtk::Label::builder()
+            .label("Values in millimetres (mm)")
+            .css_classes(["card-secondary", "hourly-note"])
+            .xalign(0.0)
+            .margin_start(6)
+            .margin_bottom(2)
+            .visible(false)
+            .build();
+        let note_for_rebuild = precip_note.clone();
+        let rebuild: Rc<dyn Fn()> = Rc::new(move || {
+            while let Some(c) = box_for_rebuild.first_child() {
+                box_for_rebuild.remove(&c);
+            }
+            let mode = *mode_cell.borrow();
+            let count = times.len().min(start + 24);
+            for i in start..count {
+                let is_now = i == start;
+                let time_label = if is_now {
+                    "Now".to_string()
+                } else {
+                    times.get(i).map(|s| api::fmt_hour(s)).unwrap_or_default()
+                };
+                let mut classes = vec!["hourly-cell"];
+                if is_now {
+                    classes.push("now");
+                }
+                let cell = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Vertical)
+                    .spacing(4)
+                    .css_classes(classes)
+                    .build();
+                cell.append(&centered_label(&time_label, &["hourly-time"]));
+                match mode {
+                    HourlyMode::Conditions => {
+                        let cell_is_day = days.get(i).copied().unwrap_or(1) == 1;
+                        let icon = gtk::Image::from_resource(&api::icon_resource(
+                            *codes.get(i).unwrap_or(&0),
+                            cell_is_day,
+                        ));
+                        icon.set_pixel_size(30);
+                        cell.append(&icon);
+                        let pop_text = pops
+                            .get(i)
+                            .and_then(|p| *p)
+                            .filter(|p| *p >= 20.0)
+                            .map(|p| format!("{}%", p.round()))
+                            .unwrap_or_else(|| " ".into());
+                        cell.append(&centered_label(&pop_text, &["hourly-pop"]));
+                        let temp = temps.get(i).copied().unwrap_or(0.0);
+                        cell.append(&centered_label(&format!("{}°", temp.round()), &["hourly-temp"]));
+                    }
+                    HourlyMode::Precipitation => {
+                        let mm = precs.get(i).and_then(|v| *v).unwrap_or(0.0);
+                        let pop = pops.get(i).and_then(|p| *p);
+                        let is_snow = *codes.get(i).unwrap_or(&0) >= 71;
+                        let mid: gtk::Widget = if mm > 0.04 || pop.unwrap_or(0.0) >= 30.0 {
+                            let img = gtk::Image::from_resource(if is_snow {
+                                "/com/github/marcvernet/Weather/icons/pick-snow.svg"
+                            } else {
+                                "/com/github/marcvernet/Weather/icons/pick-precipitation.svg"
+                            });
+                            img.set_pixel_size(17);
+                            img.upcast()
+                        } else {
+                            // keep the row height with a blank spacer
+                            centered_label(" ", &[]).upcast()
+                        };
+                        cell.append(&mid);
+                        let pop_text = pop
+                            .map(|p| format!("{}%", p.round()))
+                            .unwrap_or_else(|| " ".into());
+                        cell.append(&centered_label(&pop_text, &["hourly-pop"]));
+                        let amt = if mm >= 0.05 {
+                            format!("{:.1}", mm)
+                        } else if mm > 0.0 {
+                            "<0.1".to_string()
+                        } else {
+                            " ".into()
+                        };
+                        cell.append(&centered_label(&amt, &["hourly-temp"]));
+                    }
+                    HourlyMode::Wind => {
+                        let deg = *wdir.get(i).unwrap_or(&0.0);
+                        let da = gtk::DrawingArea::builder().build();
+                        da.set_size_request(30, 22);
+                        // arrow points where the wind is blowing *to*
+                        let rot = (deg + 180.0 - 90.0f64).to_radians();
+                        da.set_draw_func(move |_a, cr, w, h| {
+                            let _ = cr.save();
+                            cr.translate(w as f64 / 2.0, h as f64 / 2.0);
+                            cr.rotate(rot);
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+                            cr.set_line_width(2.0);
+                            cr.set_line_cap(gtk::cairo::LineCap::Round);
+                            cr.move_to(-8.0, 0.0);
+                            cr.line_to(4.0, 0.0);
+                            let _ = cr.stroke();
+                            cr.move_to(9.0, 0.0);
+                            cr.line_to(3.0, -4.5);
+                            cr.line_to(3.0, 4.5);
+                            cr.close_path();
+                            let _ = cr.fill();
+                            let _ = cr.restore();
+                        });
+                        da.set_halign(gtk::Align::Center);
+                        cell.append(&da);
+                        let spd = wspd.get(i).copied().unwrap_or(0.0).round();
+                        let unit_s = if is_f { "mph" } else { "km/h" };
+                        cell.append(&centered_label(&format!("{} {}", spd, unit_s), &["hourly-pop"]));
+                        cell.append(&centered_label(api::compass(deg), &["hourly-temp"]));
+                    }
+                }
+                box_for_rebuild.append(&cell);
+            }
+            note_for_rebuild.set_visible(matches!(mode, HourlyMode::Precipitation));
+        });
+        let daily_cell = self.daily_rebuild.clone();
+        let connect_mode = |btn: &gtk::ToggleButton,
+                            mode: HourlyMode,
+                            rebuild: Rc<dyn Fn()>,
+                            cell: Rc<RefCell<HourlyMode>>| {
+            let daily_cell = daily_cell.clone();
+            btn.connect_clicked(move |_| {
+                *cell.borrow_mut() = mode;
+                rebuild();
+                // the 10-day list mirrors the strip: same toggle, same mode
+                if let Some(f) = daily_cell.borrow().as_ref() {
+                    f();
+                }
+            });
+        };
+        connect_mode(
+            &btn_conditions,
+            HourlyMode::Conditions,
+            rebuild.clone(),
+            self.hourly_mode.clone(),
+        );
+        connect_mode(
+            &btn_precip,
+            HourlyMode::Precipitation,
+            Rc::clone(&rebuild),
+            self.hourly_mode.clone(),
+        );
+        connect_mode(
+            &btn_wind,
+            HourlyMode::Wind,
+            Rc::clone(&rebuild),
+            self.hourly_mode.clone(),
+        );
+        rebuild();
+        hourly_scroll.set_child(Some(&hourly_box));
+        let hourly_card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .css_classes(["weather-card"])
+            .hexpand(true)
+            .margin_start(10)
+            .margin_end(10)
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        hourly_card.append(&hourly_scroll);
+        hourly_card.append(&precip_note);
+        inner.append(&hourly_card);
+
+        // ----- 10-day forecast -----
+        inner.append(&self.section_label("10-Day Forecast"));
+        let daily_card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .css_classes(["weather-card"])
+            .margin_start(10)
+            .margin_end(10)
+            .margin_top(6)
+            .margin_bottom(6)
+            .spacing(2)
+            .build();
+        let week_min =
+            fc.daily.temperature_2m_min.iter().cloned().fold(f64::INFINITY, f64::min);
+        let week_max =
+            fc.daily.temperature_2m_max.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let span = (week_max - week_min).max(1.0);
+        let days = fc.daily.time.len().min(10);
+        // Per-day data pre-sliced so the rebuild closure owns its clones.
+        let names: Vec<String> = (0..days)
+            .map(|i| {
+                if i == 0 {
+                    "Today".to_string()
+                } else {
+                    fc.daily
+                        .time
+                        .get(i)
+                        .and_then(|s| api::fmt_weekday(s))
+                        .unwrap_or_default()
+                }
+            })
+            .collect();
+        let mins: Vec<f64> = fc.daily.temperature_2m_min.iter().cloned().take(days).collect();
+        let maxs: Vec<f64> = fc.daily.temperature_2m_max.iter().cloned().take(days).collect();
+        let codes: Vec<u16> = fc.daily.weather_code.iter().cloned().take(days).collect();
+        let pops: Vec<Option<f64>> =
+            fc.daily.precipitation_probability_max.iter().cloned().take(days).collect();
+        let sums: Vec<Option<f64>> =
+            fc.daily.precipitation_sum.iter().cloned().take(days).collect();
+        let winds: Vec<f64> = fc.daily.wind_speed_10m_max.iter().cloned().take(days).collect();
+        let dirs: Vec<f64> =
+            fc.daily.wind_direction_10m_dominant.iter().cloned().take(days).collect();
+        let week_wind = winds.iter().cloned().fold(0.0f64, f64::max).max(1.0);
+        let precip_hrs: Vec<f64> =
+            fc.daily.precipitation_hours.iter().cloned().take(days).collect();
+        let yesterday_max = fc.yesterday_max;
+        let today_max = *maxs.first().unwrap_or(&0.0);
+        let daily_mode_cell = self.hourly_mode.clone();
+        let card_for_daily = daily_card.clone();
+        let daily_note = gtk::Label::builder()
+            .label("Maximum wind speed, km/h")
+            .css_classes(["card-secondary", "hourly-note"])
+            .xalign(0.0)
+            .margin_start(6)
+            .margin_bottom(2)
+            .visible(false)
+            .build();
+        let note_for_daily = daily_note.clone();
+        // Rows follow the Conditions / Precipitation / Wind toggle, mirroring
+        // the hourly strip: temperature bars, probability bars or wind bars.
+        let daily_rebuild: Rc<dyn Fn()> = Rc::new(move || {
+            while let Some(c) = card_for_daily.first_child() {
+                card_for_daily.remove(&c);
+            }
+            let mode = *daily_mode_cell.borrow();
+            // One caption line under the list, contextual to the active mode.
+            let note: String = match mode {
+                HourlyMode::Wind => {
+                    if is_f { "Maximum wind speed, mph".to_string() } else { "Maximum wind speed, km/h".to_string() }
+                }
+                HourlyMode::Precipitation => {
+                    let h = *precip_hrs.first().unwrap_or(&0.0);
+                    if h >= 0.5 {
+                        format!("Precipitation for {} h today", h.round())
+                    } else {
+                        "No precipitation expected today".to_string()
+                    }
+                }
+                HourlyMode::Conditions => match yesterday_max {
+                    Some(ym) => {
+                        let d = today_max - ym;
+                        if d.abs() < 0.5 {
+                            "Today's high is the same as yesterday".to_string()
+                        } else {
+                            let dir = if d > 0.0 { "warmer" } else { "cooler" };
+                            format!(
+                                "Today's high is {:.0}° {} than yesterday",
+                                d.abs(),
+                                dir
+                            )
+                        }
+                    }
+                    None => String::new(),
+                },
+            };
+            note_for_daily.set_visible(!note.is_empty());
+            note_for_daily.set_label(&note);
+            for i in 0..days {
+                if i > 0 {
+                    card_for_daily
+                        .append(&gtk::Separator::builder().css_classes(["row-sep"]).build());
+                }
+                let d_min = *mins.get(i).unwrap_or(&0.0);
+                let d_max = *maxs.get(i).unwrap_or(&0.0);
+                let pop = pops.get(i).copied().flatten();
+                let row = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .spacing(10)
+                    .margin_start(4)
+                    .margin_end(4)
+                    .margin_top(5)
+                    .margin_bottom(5)
+                    .build();
+                row.append(
+                    &gtk::Label::builder()
+                        .label(names.get(i).map(|s| s.as_str()).unwrap_or(""))
+                        .css_classes(["day-name"])
+                        .xalign(0.0)
+                        .build(),
+                );
+                let icon = gtk::Image::from_resource(&api::icon_resource(
+                    *codes.get(i).unwrap_or(&0),
+                    true,
+                ));
+                icon.set_pixel_size(24);
+                row.append(&icon);
+                let bar = gtk::DrawingArea::builder()
+                    .height_request(12)
+                    .valign(gtk::Align::Center)
+                    .hexpand(true)
+                    .build();
+                match mode {
+                    HourlyMode::Conditions => {
+                        let pop_text = pop
+                            .map(|p| {
+                                if p >= 20.0 {
+                                    format!("{}%", p.round())
+                                } else {
+                                    String::new()
+                                }
+                            })
+                            .unwrap_or_default();
+                        row.append(
+                            &gtk::Label::builder()
+                                .label(&pop_text)
+                                .css_classes(["day-pop"])
+                                .build(),
+                        );
+                        row.append(
+                            &gtk::Label::builder()
+                                .label(&format!("{}°", d_min.round()))
+                                .css_classes(["day-temp", "dim"])
+                                .xalign(1.0)
+                                .build(),
+                        );
+                        // Range bar, coloured by the actual min/max temps.
+                        let (wmin, wmx, dmin, dmax) = (week_min, week_min + span, d_min, d_max);
+                        let to_c = |t: f64| if is_f { (t - 32.0) * 5.0 / 9.0 } else { t };
+                        let c_lo = api::temp_color(to_c(dmin));
+                        let c_hi = api::temp_color(to_c(dmax));
+                        bar.set_draw_func(move |_area, cr, width, height| {
+                            let w = width as f64;
+                            let h = 5.0_f64; // fixed thin pill, Apple-style
+                            let y = (height as f64 - h) / 2.0;
+                            let r = h / 2.0;
+                            // track
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
+                            rounded_rect(cr, 0.0, y, w, h, r);
+                            let _ = cr.fill();
+                            // day range fill, coloured by the actual min/max temps
+                            let t1 = ((dmin - wmin) / (wmx - wmin)).clamp(0.0, 1.0) * w;
+                            let t2 = ((dmax - wmin) / (wmx - wmin)).clamp(0.0, 1.0) * w;
+                            let (x1, x2) = if t2 - t1 < 6.0 {
+                                ((t1 + t2) / 2.0 - 3.0, (t1 + t2) / 2.0 + 3.0)
+                            } else {
+                                (t1, t2)
+                            };
+                            let g = gtk::cairo::LinearGradient::new(x1, 0.0, x2, 0.0);
+                            let _ = g.add_color_stop_rgba(0.0, c_lo.0, c_lo.1, c_lo.2, 1.0);
+                            let _ = g.add_color_stop_rgba(1.0, c_hi.0, c_hi.1, c_hi.2, 1.0);
+                            let _ = cr.set_source(&g);
+                            rounded_rect(cr, x1, y, x2 - x1, h, r);
+                            let _ = cr.fill();
+                        });
+                        row.append(&bar);
+                        row.append(
+                            &gtk::Label::builder()
+                                .label(&format!("{}°", d_max.round()))
+                                .css_classes(["day-temp"])
+                                .xalign(1.0)
+                                .build(),
+                        );
+                    }
+                    HourlyMode::Precipitation => {
+                        row.append(
+                            &gtk::Label::builder()
+                                .label(" ")
+                                .css_classes(["day-pop"])
+                                .build(),
+                        );
+                        let mm = sums.get(i).copied().flatten().unwrap_or(0.0);
+                        let mm_text = if mm >= 0.05 {
+                            format!("{:.1} mm", mm)
+                        } else if mm > 0.0 {
+                            "<0.1 mm".to_string()
+                        } else {
+                            "—".to_string()
+                        };
+                        row.append(
+                            &gtk::Label::builder()
+                                .label(&mm_text)
+                                .css_classes(["day-temp", "dim"])
+                                .xalign(1.0)
+                                .build(),
+                        );
+                        // Probability bar: fills from the left with the rain chance.
+                        let p = pop.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+                        bar.set_draw_func(move |_area, cr, width, height| {
+                            let w = width as f64;
+                            let h = 5.0_f64;
+                            let y = (height as f64 - h) / 2.0;
+                            let r = h / 2.0;
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
+                            rounded_rect(cr, 0.0, y, w, h, r);
+                            let _ = cr.fill();
+                            let x2 = (p * w).max(h);
+                            let g = gtk::cairo::LinearGradient::new(0.0, 0.0, w, 0.0);
+                            let _ = g.add_color_stop_rgba(0.0, 0.55, 0.80, 0.98, 1.0);
+                            let _ = g.add_color_stop_rgba(1.0, 0.16, 0.42, 0.92, 1.0);
+                            let _ = cr.set_source(&g);
+                            rounded_rect(cr, 0.0, y, x2, h, r);
+                            let _ = cr.fill();
+                        });
+                        row.append(&bar);
+                        let pop_text = pop
+                            .map(|p| format!("{}%", p.round()))
+                            .unwrap_or_else(|| "—".to_string());
+                        row.append(
+                            &gtk::Label::builder()
+                                .label(&pop_text)
+                                .css_classes(["day-temp"])
+                                .xalign(1.0)
+                                .build(),
+                        );
+                    }
+                    HourlyMode::Wind => {
+                        row.append(
+                            &gtk::Label::builder()
+                                .label(" ")
+                                .css_classes(["day-pop"])
+                                .build(),
+                        );
+                        let deg = *dirs.get(i).unwrap_or(&0.0);
+                        row.append(
+                            &gtk::Label::builder()
+                                .label(api::compass(deg))
+                                .css_classes(["day-temp", "dim"])
+                                .xalign(1.0)
+                                .build(),
+                        );
+                        // Wind bar: speed relative to the week's windiest day.
+                        let spd = *winds.get(i).unwrap_or(&0.0);
+                        let f = (spd / week_wind).clamp(0.0, 1.0);
+                        bar.set_draw_func(move |_area, cr, width, height| {
+                            let w = width as f64;
+                            let h = 5.0_f64;
+                            let y = (height as f64 - h) / 2.0;
+                            let r = h / 2.0;
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
+                            rounded_rect(cr, 0.0, y, w, h, r);
+                            let _ = cr.fill();
+                            let x2 = (f * w).max(h);
+                            let g = gtk::cairo::LinearGradient::new(0.0, 0.0, w, 0.0);
+                            let _ = g.add_color_stop_rgba(0.0, 0.62, 0.82, 0.92, 1.0);
+                            let _ = g.add_color_stop_rgba(1.0, 0.35, 0.58, 0.95, 1.0);
+                            let _ = cr.set_source(&g);
+                            rounded_rect(cr, 0.0, y, x2, h, r);
+                            let _ = cr.fill();
+                        });
+                        row.append(&bar);
+                        row.append(
+                            &gtk::Label::builder()
+                                .label(&format!("{}", spd.round()))
+                                .css_classes(["day-temp"])
+                                .xalign(1.0)
+                                .build(),
+                        );
+                    }
+                }
+                card_for_daily.append(&row);
+            }
+        });
+        *self.daily_rebuild.borrow_mut() = Some(Rc::clone(&daily_rebuild));
+        daily_rebuild();
+        inner.append(&daily_card);
+        inner.append(&daily_note);
+
+        // ----- detail cards -----
+        let flow = gtk::FlowBox::builder()
+            .min_children_per_line(2)
+            .max_children_per_line(4)
+            .homogeneous(true)
+            .row_spacing(12)
+            .column_spacing(12)
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        // Tapping any card opens its detail dialog.
+        let open_card: Rc<dyn Fn(CardKind)> = {
+            let fc_c = fc.clone();
+            let win_c = self.window.clone();
+            let is_f_c = is_f;
+            let start_c = start;
+            Rc::new(move |kind| show_detail(&win_c, kind, &fc_c, is_f_c, start_c))
+        };
+        // Debug hook: WEATHER_TEST_DETAIL=uv|wind|moon|... opens a dialog on load.
+        if let Ok(k) = std::env::var("WEATHER_TEST_DETAIL") {
+            if let Some(kind) = CardKind::from_name(&k) {
+                let open = Rc::clone(&open_card);
+                glib::timeout_add_local_once(std::time::Duration::from_millis(4000), move || {
+                    open(kind);
+                });
+            }
+        }
+
+        // Feels like
+        // ----- Feels Like: value + dual-marker thermometer scale -----
+        let feels = current.apparent_temperature;
+        let actual = current.temperature_2m;
+        let feels_note = if feels <= actual - 1.0 {
+            "Wind is making it feel colder."
+        } else if feels >= actual + 1.0 {
+            "Humidity is making it feel warmer."
+        } else {
+            "Similar to the actual temperature."
+        };
+        let feels_body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        feels_body.append(
+            &gtk::Label::builder()
+                .label(&format!("{}°", feels.round()))
+                .css_classes(["card-value"])
+                .xalign(0.0)
+                .build(),
+        );
+        feels_body.append(
+            &gtk::Label::builder()
+                .label(&format!("Actual: {}°", actual.round()))
+                .css_classes(["card-value-sm", "dim"])
+                .xalign(0.0)
+                .build(),
+        );
+        let feels_bar = gtk::DrawingArea::builder().build();
+        feels_bar.set_size_request(-1, 22);
+        feels_bar.set_margin_top(10);
+        feels_bar.set_margin_bottom(8);
+        feels_bar.set_hexpand(true);
+        feels_bar.set_draw_func(move |_a, cr, w, h| {
+            let w = w as f64;
+            let h = h as f64;
+            let y = h / 2.0;
+            // scale spanning both readings with a little air
+            let lo = feels.min(actual) - 1.5;
+            let hi = feels.max(actual) + 1.5;
+            let fx = |v: f64| 6.0 + ((v - lo) / (hi - lo)).clamp(0.07, 0.93) * (w - 12.0);
+            // track
+            cr.set_line_width(3.0);
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
+            cr.move_to(6.0, y);
+            cr.line_to(w - 6.0, y);
+            let _ = cr.stroke();
+            // tick marking the actual temperature
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.9);
+            cr.set_line_width(3.0);
+            cr.move_to(fx(actual), y - 7.0);
+            cr.line_to(fx(actual), y + 7.0);
+            let _ = cr.stroke();
+            // capsule at the feels-like position showing the offset
+            let d = (feels - actual).round();
+            let txt = if d < 0.0 {
+                format!("↓ {}°", d.abs())
+            } else if d > 0.0 {
+                format!("↑ {}°", d)
+            } else {
+                "0°".to_string()
+            };
+            let _ = cr.select_font_face(
+                "Sans",
+                gtk::cairo::FontSlant::Normal,
+                gtk::cairo::FontWeight::Bold,
+            );
+            cr.set_font_size(10.0);
+            let (tw, th) = cr
+                .text_extents(&txt)
+                .ok()
+                .map(|t| (t.width(), t.height()))
+                .unwrap_or((24.0, 10.0));
+            let cw = tw + 16.0;
+            let chh = 16.0;
+            let cx = (fx(feels) - cw / 2.0).clamp(2.0, (w - cw - 2.0).max(2.0));
+            cr.set_source_rgba(0.49, 0.77, 0.96, 1.0);
+            rounded_rect(cr, cx, y - chh / 2.0, cw, chh, chh / 2.0);
+            let _ = cr.fill();
+            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+            if let Ok(te) = cr.text_extents(&txt) {
+                cr.move_to(cx + cw / 2.0 - te.width() / 2.0 - te.x_bearing(), y - th / 2.0 - te.y_bearing());
+                let _ = cr.show_text(&txt);
+            }
+        });
+        feels_body.append(&feels_bar);
+        feels_body.append(
+            &gtk::Label::builder()
+                .label(feels_note)
+                .css_classes(["card-secondary"])
+                .xalign(0.0)
+                .wrap(true)
+                .build(),
+        );
+        add_card(&flow, &card_widget("Feels Like", &feels_body), CardKind::FeelsLike, &open_card);
+
+        // UV Index (from hourly "now", falling back to daily max)
+        let uv = fc
+            .hourly
+            .uv_index
+            .get(start)
+            .and_then(|v| *v)
+            .or_else(|| fc.daily.uv_index_max.first().and_then(|v| *v))
+            .unwrap_or(0.0);
+        let (uv_text, _) = api::uv_label(uv);
+        // What the rest of the day has in store, for the footnote.
+        let remaining = fc
+            .hourly
+            .uv_index
+            .iter()
+            .skip(start)
+            .filter_map(|v| *v)
+            .fold(0.0f64, f64::max);
+        let uv_note = if remaining <= 0.05 {
+            if uv > 0.5 {
+                format!("Peaked at {} earlier today.", uv_text)
+            } else {
+                "No UV expected today.".to_string()
+            }
+        } else if remaining - uv < 0.6 {
+            format!("{} for the rest of the day.", api::uv_label(remaining).0)
+        } else {
+            format!("Getting {} later today.", api::uv_label(remaining).0)
+        };
+        let uv_body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        uv_body.append(
+            &gtk::Label::builder()
+                .label(&format!("{}", uv.round()))
+                .css_classes(["card-value"])
+                .xalign(0.0)
+                .build(),
+        );
+        uv_body.append(
+            &gtk::Label::builder()
+                .label(uv_text)
+                .css_classes(["card-value-sm"])
+                .xalign(0.0)
+                .build(),
+        );
+        // gradient scale bar with a marker at the current value
+        let uv_bar = gtk::DrawingArea::builder().build();
+        uv_bar.set_size_request(-1, 10);
+        uv_bar.set_margin_top(8);
+        uv_bar.set_margin_bottom(6);
+        uv_bar.set_hexpand(true);
+        uv_bar.set_draw_func(move |_a, cr, w, h| {
+            const TAU: f64 = std::f64::consts::TAU;
+            let w = w as f64;
+            let h = h as f64;
+            let r = h / 2.0;
+            let g = gtk::cairo::LinearGradient::new(0.0, 0.0, w, 0.0);
+            let _ = g.add_color_stop_rgba(0.00, 0.30, 0.85, 0.42, 1.0);
+            let _ = g.add_color_stop_rgba(0.27, 0.98, 0.90, 0.30, 1.0);
+            let _ = g.add_color_stop_rgba(0.50, 0.98, 0.58, 0.25, 1.0);
+            let _ = g.add_color_stop_rgba(0.75, 0.95, 0.30, 0.30, 1.0);
+            let _ = g.add_color_stop_rgba(1.00, 0.90, 0.20, 0.90, 1.0);
+            let _ = cr.set_source(g);
+            rounded_rect(cr, 0.0, 0.0, w, h, r);
+            let _ = cr.fill();
+            let frac = (uv / 11.0).clamp(0.0, 1.0);
+            let x = r + frac * (w - 2.0 * r).max(0.0);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+            cr.arc(x, h / 2.0, r - 1.0, 0.0, TAU);
+            let _ = cr.fill();
+        });
+        uv_body.append(&uv_bar);
+        uv_body.append(
+            &gtk::Label::builder()
+                .label(&uv_note)
+                .css_classes(["card-secondary"])
+                .xalign(0.0)
+                .wrap(true)
+                .build(),
+        );
+        add_card(&flow, &card_widget("UV Index", &uv_body), CardKind::Uv, &open_card);
+
+        // ----- Air Quality: European AQI from the air-quality endpoint -----
+        if let Some(aqi) = fc.aqi.as_ref() {
+            if let Some(v) = aqi.current.european_aqi {
+                let aqi_body = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Vertical)
+                    .spacing(2)
+                    .build();
+                aqi_body.append(
+                    &gtk::Label::builder()
+                        .label(aqi_band(v))
+                        .css_classes(["card-value"])
+                        .xalign(0.0)
+                        .build(),
+                );
+                aqi_body.append(
+                    &gtk::Label::builder()
+                        .label(&format!("AQI {}", v.round()))
+                        .css_classes(["card-value-sm"])
+                        .xalign(0.0)
+                        .build(),
+                );
+                let aqi_bar = gtk::DrawingArea::builder().build();
+                aqi_bar.set_size_request(-1, 10);
+                aqi_bar.set_margin_top(8);
+                aqi_bar.set_margin_bottom(6);
+                aqi_bar.set_hexpand(true);
+                let frac = (v / 120.0).clamp(0.0, 1.0);
+                aqi_bar.set_draw_func(move |_a, cr, w, h| {
+                    const TAU: f64 = std::f64::consts::TAU;
+                    let w = w as f64;
+                    let h = h as f64;
+                    let r = h / 2.0;
+                    let g = gtk::cairo::LinearGradient::new(0.0, 0.0, w, 0.0);
+                    let _ = g.add_color_stop_rgba(0.00, 0.30, 0.85, 0.42, 1.0);
+                    let _ = g.add_color_stop_rgba(0.17, 0.98, 0.90, 0.30, 1.0);
+                    let _ = g.add_color_stop_rgba(0.34, 0.98, 0.62, 0.25, 1.0);
+                    let _ = g.add_color_stop_rgba(0.51, 0.95, 0.30, 0.30, 1.0);
+                    let _ = g.add_color_stop_rgba(0.72, 0.65, 0.35, 0.80, 1.0);
+                    let _ = g.add_color_stop_rgba(1.00, 0.55, 0.20, 0.25, 1.0);
+                    let _ = cr.set_source(g);
+                    rounded_rect(cr, 0.0, 0.0, w, h, r);
+                    let _ = cr.fill();
+                    let x = r + frac * (w - 2.0 * r).max(0.0);
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                    cr.arc(x, h / 2.0, r - 1.0, 0.0, TAU);
+                    let _ = cr.fill();
+                });
+                aqi_body.append(&aqi_bar);
+                let mut bits: Vec<String> = Vec::new();
+                if let Some(p) = aqi.current.pm2_5 {
+                    bits.push(format!("PM2.5 {:.0}", p));
+                }
+                if let Some(n) = aqi.current.nitrogen_dioxide {
+                    bits.push(format!("NO\u{2082} {:.0}", n));
+                }
+                if !bits.is_empty() {
+                    aqi_body.append(
+                        &gtk::Label::builder()
+                            .label(&format!("{} \u{00b5}g/m\u{00b3}", bits.join("  ·  ")))
+                            .css_classes(["card-secondary"])
+                            .xalign(0.0)
+                            .build(),
+                    );
+                }
+                add_card(
+                    &flow,
+                    &card_widget("Air Quality", &aqi_body),
+                    CardKind::AirQuality,
+                    &open_card,
+                );
+            }
+        }
+
+        // ----- Wind: rows + compass dial, sized to live in the card grid -----
+        let unit_s = if is_f { "mph" } else { "km/h" };
+        let wind_body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(14)
+            .build();
+        let wind_rows = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .build();
+        let wind_row = |label: &str, value: String| -> gtk::Box {
+            let row = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(8)
+                .margin_top(4)
+                .margin_bottom(4)
+                .build();
+            row.append(
+                &gtk::Label::builder()
+                    .label(label)
+                    .css_classes(["card-row-label"])
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .build(),
+            );
+            row.append(
+                &gtk::Label::builder()
+                    .label(value)
+                    .css_classes(["card-row-value"])
+                    .xalign(1.0)
+                    .build(),
+            );
+            row
+        };
+        let sep = || -> gtk::Separator { gtk::Separator::builder().css_classes(["row-sep"]).build() };
+        wind_rows.append(&wind_row(
+            "Wind",
+            format!("{} {}", current.wind_speed_10m.round(), unit_s),
+        ));
+        wind_rows.append(&sep());
+        wind_rows.append(&wind_row(
+            "Gusts",
+            format!(
+                "{} {}",
+                current.wind_gusts_10m.unwrap_or(current.wind_speed_10m).round(),
+                unit_s
+            ),
+        ));
+        wind_rows.append(&sep());
+        wind_rows.append(&wind_row(
+            "Direction",
+            format!(
+                "{}° {}",
+                current.wind_direction_10m.round(),
+                api::compass(current.wind_direction_10m)
+            ),
+        ));
+        wind_body.append(&wind_rows);
+
+        // Compass dial. The needle is drawn as two segments with a clear gap
+        // around the centre so it never crosses the speed readout.
+        let deg = current.wind_direction_10m.to_radians();
+        let speed_txt = format!("{}", current.wind_speed_10m.round());
+        let compass = gtk::DrawingArea::builder().build();
+        compass.set_size_request(118, 118);
+        compass.set_valign(gtk::Align::Center);
+        compass.set_draw_func(move |_a, cr, w, h| {
+            const TAU: f64 = std::f64::consts::TAU;
+            let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+            let r = (w.min(h) as f64) / 2.0 - 17.0;
+            let ux = |bearing: f64| bearing.sin(); // screen x for meteorological bearing
+            let uy = |bearing: f64| -bearing.cos(); // screen y (north = up)
+            for i in 0..72 {
+                let a = i as f64 * 5.0f64.to_radians();
+                let cardinal = i % 18 == 0;
+                let inter = i % 9 == 0;
+                let len = if cardinal { 8.0 } else if inter { 5.5 } else { 3.0 };
+                let alpha = if cardinal { 0.9 } else if inter { 0.55 } else { 0.32 };
+                cr.set_source_rgba(1.0, 1.0, 1.0, alpha);
+                cr.set_line_width(if cardinal { 1.6 } else { 1.0 });
+                cr.move_to(cx + ux(a) * r, cy + uy(a) * r);
+                cr.line_to(cx + ux(a) * (r - len), cy + uy(a) * (r - len));
+                let _ = cr.stroke();
+            }
+            let _ = cr.select_font_face(
+                "Sans",
+                gtk::cairo::FontSlant::Normal,
+                gtk::cairo::FontWeight::Bold,
+            );
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+            cr.set_font_size(11.0);
+            for (text, dx, dy) in [
+                ("N", 0.0, -(r + 12.0)),
+                ("E", r + 12.0, 0.0),
+                ("S", 0.0, r + 12.0),
+                ("W", -(r + 12.0), 0.0),
+            ] {
+                if let Ok(te) = cr.text_extents(text) {
+                    cr.move_to(
+                        cx + dx - te.width() / 2.0 - te.x_bearing(),
+                        cy + dy - te.height() / 2.0 - te.y_bearing(),
+                    );
+                    let _ = cr.show_text(text);
+                }
+            }
+            // centre speed over unit
+            cr.set_font_size(17.0);
+            if let Ok(te) = cr.text_extents(&speed_txt) {
+                cr.move_to(cx - te.width() / 2.0 - te.x_bearing(), cy - 1.0);
+                let _ = cr.show_text(&speed_txt);
+            }
+            cr.set_font_size(9.5);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.8);
+            let unit_txt = if is_f { "mph" } else { "km/h" };
+            if let Ok(te) = cr.text_extents(unit_txt) {
+                cr.move_to(cx - te.width() / 2.0 - te.x_bearing(), cy + 13.0);
+                let _ = cr.show_text(unit_txt);
+            }
+            // needle: two segments leaving a hole around the centre text
+            let outer = r * 0.84;
+            let inner = r * 0.52;
+            let (fx, fy) = (cx + ux(deg) * outer, cy + uy(deg) * outer); // from-side (dot)
+            let (tx, ty) = (cx - ux(deg) * outer, cy - uy(deg) * outer); // to-side (arrow)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+            cr.set_line_width(2.0);
+            cr.move_to(fx, fy);
+            cr.line_to(cx + ux(deg) * inner, cy + uy(deg) * inner);
+            let _ = cr.stroke();
+            cr.move_to(cx - ux(deg) * inner, cy - uy(deg) * inner);
+            cr.line_to(tx, ty);
+            let _ = cr.stroke();
+            // arrowhead on the "blowing to" end
+            let vx = tx - cx;
+            let vy = ty - cy;
+            let vl = (vx * vx + vy * vy).sqrt().max(1.0);
+            let (uxn, uyn) = (vx / vl, vy / vl);
+            let (px, py) = (-uyn, uxn);
+            cr.move_to(tx, ty);
+            cr.line_to(tx - uxn * 9.0 + px * 5.0, ty - uyn * 9.0 + py * 5.0);
+            cr.line_to(tx - uxn * 9.0 - px * 5.0, ty - uyn * 9.0 - py * 5.0);
+            cr.close_path();
+            let _ = cr.fill();
+            // dot on the source side
+            cr.arc(fx, fy, 5.0, 0.0, TAU);
+            let _ = cr.fill();
+        });
+        wind_body.append(&compass);
+        add_card(&flow, &card_widget("Wind", &wind_body), CardKind::Wind, &open_card);
+
+        // Wind card (full width, with compass) moved out of the grid below.
+
+        // Humidity + dew point
+        let dew = api::dew_point(current.temperature_2m, current.relative_humidity_2m);
+        add_card(
+            &flow,
+            &card(
+                "Humidity",
+                &format!("{}%", current.relative_humidity_2m.round()),
+                &format!("Dew point {}°", dew.round()),
+            ),
+            CardKind::Humidity,
+            &open_card,
+        );
+
+        // ----- Pressure: gauge dial, styled like the wind compass -----
+        let p_now = current.pressure_msl;
+        let series: Vec<f64> = fc.hourly.pressure_msl.iter().filter_map(|v| *v).collect();
+        let (p_lo_day, p_hi_day) = if series.is_empty() {
+            (p_now, p_now)
+        } else {
+            (
+                series.iter().cloned().fold(f64::INFINITY, f64::min),
+                series.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+            )
+        };
+        let past = fc.hourly.pressure_msl.get(start.saturating_sub(6)).and_then(|v| *v);
+        let trend = match past {
+            Some(p) if p_now - p > 0.6 => "Rising",
+            Some(p) if p_now - p < -0.6 => "Falling",
+            _ => "Steady",
+        };
+        let press_body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(14)
+            .build();
+        let press_rows = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .build();
+        let press_row = |label: &str, value: String| -> gtk::Box {
+            let row = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(8)
+                .margin_top(4)
+                .margin_bottom(4)
+                .build();
+            row.append(
+                &gtk::Label::builder()
+                    .label(label)
+                    .css_classes(["card-row-label"])
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .build(),
+            );
+            row.append(
+                &gtk::Label::builder()
+                    .label(value)
+                    .css_classes(["card-row-value"])
+                    .xalign(1.0)
+                    .build(),
+            );
+            row
+        };
+        press_rows.append(&press_row("Trend", trend.to_string()));
+        press_rows.append(&gtk::Separator::builder().css_classes(["row-sep"]).build());
+        press_rows.append(&press_row(
+            "Today",
+            format!("{}–{} hPa", p_lo_day.round(), p_hi_day.round()),
+        ));
+        press_body.append(&press_rows);
+
+        let gauge = gtk::DrawingArea::builder().build();
+        gauge.set_size_request(118, 118);
+        gauge.set_valign(gtk::Align::Center);
+        gauge.set_draw_func(move |_a, cr, w, h| {
+            let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+            let r = (w.min(h) as f64) / 2.0 - 14.0;
+            let ux = |a: f64| a.sin();  // screen x for clockwise-from-top angle
+            let uy = |a: f64| -a.cos(); // screen y (top = 0)
+            // value → fraction of the 270° arc (gap centred at the bottom)
+            let t = ((p_now - 960.0) / (1060.0 - 960.0)).clamp(0.0, 1.0);
+            let needle = -135f64.to_radians() + t * 270f64.to_radians();
+            // tick ring
+            let n = 56;
+            for i in 0..=n {
+                let a = -135f64.to_radians() + (i as f64 / n as f64) * 270f64.to_radians();
+                let near = (a - needle).abs() < 6f64.to_radians();
+                let len = if near { 7.0 } else { 4.5 };
+                cr.set_source_rgba(1.0, 1.0, 1.0, if near { 0.85 } else { 0.30 });
+                cr.set_line_width(1.0);
+                cr.move_to(cx + ux(a) * r, cy + uy(a) * r);
+                cr.line_to(cx + ux(a) * (r - len), cy + uy(a) * (r - len));
+                let _ = cr.stroke();
+            }
+            // needle: bright rounded dash, same footprint as a tick
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+            cr.set_line_width(3.5);
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.move_to(cx + ux(needle) * (r + 1.5), cy + uy(needle) * (r + 1.5));
+            cr.line_to(cx + ux(needle) * (r - 7.0), cy + uy(needle) * (r - 7.0));
+            let _ = cr.stroke();
+            // centre value over unit
+            let _ = cr.select_font_face(
+                "Sans",
+                gtk::cairo::FontSlant::Normal,
+                gtk::cairo::FontWeight::Bold,
+            );
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+            let v = p_now.round() as i64;
+            let val_txt = if v >= 1000 {
+                format!("{}{:03}", v / 1000, v % 1000)
+            } else {
+                v.to_string()
+            };
+            cr.set_font_size(17.0);
+            if let Ok(te) = cr.text_extents(&val_txt) {
+                cr.move_to(cx - te.width() / 2.0 - te.x_bearing(), cy - 1.0);
+                let _ = cr.show_text(&val_txt);
+            }
+            cr.set_font_size(9.5);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.8);
+            if let Ok(te) = cr.text_extents("hPa") {
+                cr.move_to(cx - te.width() / 2.0 - te.x_bearing(), cy + 13.0);
+                let _ = cr.show_text("hPa");
+            }
+            // Low / High below the arc ends
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.65);
+            cr.set_font_size(9.5);
+            let d = std::f64::consts::FRAC_1_SQRT_2 * r;
+            for (text, dx, dy) in [("Low", -d, d + 9.0), ("High", d, d + 9.0)] {
+                if let Ok(te) = cr.text_extents(text) {
+                    cr.move_to(
+                        cx + dx - te.width() / 2.0 - te.x_bearing(),
+                        cy + dy - te.height() / 2.0 - te.y_bearing(),
+                    );
+                    let _ = cr.show_text(text);
+                }
+            }
+        });
+        press_body.append(&gauge);
+        add_card(&flow, &card_widget("Pressure", &press_body), CardKind::Pressure, &open_card);
+
+        // Visibility
+        let vis_m = fc.hourly.visibility.get(start).and_then(|v| *v).unwrap_or(16_000.0);
+        let (vis_value, vis_note) = if is_f {
+            let mi = vis_m * 0.000621371;
+            (
+                format!("{:.1} mi", mi),
+                if mi >= 10.0 { "Perfectly clear" } else if mi >= 4.0 { "Clear" } else { "Moderate" },
+            )
+        } else {
+            let km = vis_m / 1000.0;
+            (
+                if km >= 10.0 { format!("{} km", km.round()) } else { format!("{:.1} km", km) },
+                if km >= 16.0 { "Perfectly clear" } else if km >= 8.0 { "Clear" } else { "Moderate" },
+            )
+        };
+        add_card(&flow, &card("Visibility", &vis_value, vis_note), CardKind::Visibility, &open_card);
+
+        // ----- Dew Point: absolute humidity comfort -----
+        let dew = fc.current.dew_point_2m;
+        let dew_c = if is_f { (dew - 32.0) * 5.0 / 9.0 } else { dew };
+        let dew_note = dew_comfort(dew_c);
+        add_card(
+            &flow,
+            &card("Dew Point", &format!("{}°", dew.round()), dew_note),
+            CardKind::DewPoint,
+            &open_card,
+        );
+
+        // ----- Sunrise / Sunset arc tile -----
+        // The primary time alternates with the sun's state: before sunrise and
+        // after sunset the upcoming sunrise is featured; during the day the
+        // upcoming sunset is featured. A sun marker rides the arc (below the
+        // horizon when the sun is down).
+        let hm = |s: &str| -> Option<u32> {
+            let t = s.get(11..16)?;
+            let h: u32 = t.get(0..2)?.parse().ok()?;
+            let m: u32 = t.get(3..5)?.parse().ok()?;
+            Some(h * 60 + m)
+        };
+        let fmt = |s: &Option<String>| s.as_deref().map(api::fmt_clock).unwrap_or_default();
+        let sr = fc.daily.sunrise.first().and_then(|s| hm(s));
+        let ss = fc.daily.sunset.first().and_then(|s| hm(s));
+        let nowm = hm(&current.time);
+        let (sun_title, sun_big, sun_note, t_frac) = match (sr, ss, nowm) {
+            (Some(sr0), Some(_), Some(n)) if n < sr0 => (
+                "Sunrise",
+                fmt(&fc.daily.sunrise.first().cloned()),
+                format!("Sunset: {}", fmt(&fc.daily.sunset.first().cloned())),
+                -0.14f64,
+            ),
+            (Some(_), Some(ss0), Some(n)) if n >= ss0 => (
+                "Sunrise",
+                fmt(&fc.daily.sunrise.get(1).cloned()),
+                format!("Sunset: {}", fmt(&fc.daily.sunset.first().cloned())),
+                1.14,
+            ),
+            (Some(sr0), Some(ss0), Some(n)) => (
+                "Sunset",
+                fmt(&fc.daily.sunset.first().cloned()),
+                format!("Sunrise: {}", fmt(&fc.daily.sunrise.first().cloned())),
+                ((n - sr0) as f64 / (ss0 - sr0).max(1) as f64).clamp(0.0, 1.0),
+            ),
+            _ => ("Sun", String::new(), String::new(), 0.5),
+        };
+        let sun_body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        sun_body.append(
+            &gtk::Label::builder()
+                .label(&sun_big)
+                .css_classes(["card-value"])
+                .xalign(0.0)
+                .build(),
+        );
+        let arc = sun_arc_widget(t_frac, 64);
+        sun_body.append(&arc);
+        sun_body.append(
+            &gtk::Label::builder()
+                .label(&sun_note)
+                .css_classes(["card-secondary"])
+                .xalign(0.0)
+                .build(),
+        );
+        // Sunshine hours out of the available daylight.
+        let sun_h = *fc.daily.sunshine_duration.first().unwrap_or(&0.0);
+        let day_h = *fc.daily.daylight_duration.first().unwrap_or(&0.0);
+        if sun_h > 0.0 && day_h > 0.0 {
+            sun_body.append(
+                &gtk::Label::builder()
+                    .label(&format!(
+                        "Sunshine: {:.1} h of {:.1} h daylight",
+                        sun_h / 3600.0,
+                        day_h / 3600.0
+                    ))
+                    .css_classes(["card-secondary"])
+                    .xalign(0.0)
+                    .build(),
+            );
+        }
+        add_card(&flow, &card_widget(sun_title, &sun_body), CardKind::Sun, &open_card);
+
+        // ----- Moon: rendered phase disc, next rise/set, visibility state -----
+        let mi = moon_info(fc);
+        let (moon_title, moon_ev, visible, moon_big, moon_sub) = (
+            mi.title,
+            mi.event.clone(),
+            mi.visible,
+            mi.big.clone(),
+            mi.sub.clone(),
+        );
+        let illum = mi.illum;
+        let moon_body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(14)
+            .build();
+        // WEATHER_MOON_STYLE=abstract for the flat vector moon; default raster
+        let moon_style = std::env::var("WEATHER_MOON_STYLE").unwrap_or_else(|_| "raster".into());
+        let tex = if moon_style == "raster" { moon_texture() } else { None };
+        let disc_widget = moon_disc_widget(mi.phase, mi.waxing, 92, tex.is_some(), tex);
+        moon_body.append(&disc_widget);
+        let moon_info = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .build();
+        moon_info.append(
+            &gtk::Label::builder()
+                .label(&moon_big)
+                .css_classes(["card-value"])
+                .xalign(0.0)
+                .build(),
+        );
+        moon_info.append(
+            &gtk::Label::builder()
+                .label(&moon_sub)
+                .css_classes(["card-secondary"])
+                .xalign(0.0)
+                .build(),
+        );
+        moon_info.append(&gtk::Separator::builder().css_classes(["row-sep"]).build());
+        let vis_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .margin_top(4)
+            .build();
+        vis_row.append(
+            &gtk::Label::builder()
+                .label(if moon_ev.is_some() {
+                    if visible {
+                        "Visible now"
+                    } else {
+                        "Below horizon"
+                    }
+                } else {
+                    ""
+                })
+                .css_classes(["card-value-sm"])
+                .xalign(0.0)
+                .hexpand(true)
+                .build(),
+        );
+        vis_row.append(
+            &gtk::Label::builder()
+                .label(&format!("{}% illuminated", illum))
+                .css_classes(["card-secondary"])
+                .xalign(1.0)
+                .build(),
+        );
+        moon_info.append(&vis_row);
+        moon_info.append(
+            &gtk::Label::builder()
+                .label(&format!("Full moon {}", mi.full_date))
+                .css_classes(["card-secondary"])
+                .xalign(0.0)
+                .margin_top(2)
+                .build(),
+        );
+        moon_body.append(&moon_info);
+        add_card(&flow, &card_widget(moon_title, &moon_body), CardKind::Moon, &open_card);
+
+        // Chance of rain
+        let rain_today = fc
+            .daily
+            .precipitation_probability_max
+            .first()
+            .and_then(|v| *v)
+            .unwrap_or(0.0);
+        add_card(
+            &flow,
+            &card("Chance of Rain", &format!("{}%", rain_today.round()), "Today"),
+            CardKind::Rain,
+            &open_card,
+        );
+
+        inner.append(&flow);
+
+        // Say where the numbers come from — like Apple Weather's source
+        // credit, and tappable so people can see the provider for themselves.
+        let source = gtk::LinkButton::builder()
+            .uri("https://open-meteo.com/")
+            .label("Weather data by Open-Meteo.com")
+            .css_classes(["data-source"])
+            .halign(gtk::Align::Center)
+            .margin_top(20)
+            .margin_bottom(4)
+            .build();
+        inner.append(&source);
+
+        let clamp = adw::Clamp::builder()
+            .maximum_size(880)
+            .child(&inner)
+            .halign(gtk::Align::Center)
+            .hexpand(true)
+            .build();
+        page.set_content(&clamp);
+    }
+
+    fn section_label(&self, text: &str) -> gtk::Label {
+        gtk::Label::builder()
+            .label(text)
+            .css_classes(["section-title"])
+            .xalign(0.0)
+            .build()
+    }
+
+    fn hourly_start_index(&self, fc: &Forecast) -> usize {
+        let now = &fc.current.time;
+        match fc.hourly.time.iter().position(|t| t >= now) {
+            Some(0) => 0,
+            Some(i) => i.saturating_sub(1),
+            None => 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small widget helpers
+// ---------------------------------------------------------------------------
+
+/// Path of the moon's illuminated region: the lit half-circle plus an
+/// elliptical terminator through (e, 0). Drawn as a parametric polyline
+/// because cairo re-transforms the stored path by the CTM active at fill
+/// time, which would silently undo a nested scale(k, 1).
+fn lit_path(cr: &gtk::cairo::Context, r: f64, e: f64) {
+    const HP: f64 = std::f64::consts::FRAC_PI_2;
+    cr.new_path();
+    cr.arc(0.0, 0.0, r, -HP, HP); // right (lit) half
+    for i in 1..=32i32 {
+        let t = HP - (i as f64) * std::f64::consts::PI / 32.0;
+        cr.line_to(e * t.cos(), r * t.sin());
+    }
+    cr.close_path();
+}
+
+fn centered_label(text: &str, classes: &[&str]) -> gtk::Label {
+    let l = gtk::Label::builder().label(text).build();
+    for c in classes {
+        l.add_css_class(c);
+    }
+    l
+}
+
+// ---------------------------------------------------------------------------
+// Card detail dialogs: tapping a glass card opens an adw::Dialog with the
+// 24-hour story behind its number.
+// ---------------------------------------------------------------------------
+
+/// 24 values from `start`; missing hours become NaN (skipped by charts).
+fn take24(vals: &[f64], start: usize) -> Vec<f64> {
+    vals.iter().skip(start).take(24).copied().collect()
+}
+
+fn take24_opt(vals: &[Option<f64>], start: usize) -> Vec<f64> {
+    vals.iter()
+        .skip(start)
+        .take(24)
+        .map(|v| v.unwrap_or(f64::NAN))
+        .collect()
+}
+
+/// Simple auto-scaled 24 h line chart shared by the detail dialogs.
+fn line_chart(series: &[(&str, Vec<f64>, (f64, f64, f64))], unit: &str) -> gtk::DrawingArea {
+    let da = gtk::DrawingArea::builder().build();
+    da.set_size_request(-1, 140);
+    da.set_hexpand(true);
+    let series: Vec<(String, Vec<f64>, (f64, f64, f64))> = series
+        .iter()
+        .map(|(name, vals, col)| (name.to_string(), vals.clone(), *col))
+        .collect();
+    let unit = unit.to_string();
+    da.set_draw_func(move |_a, cr, w, h| {
+        let (w, h) = (w as f64, h as f64);
+        let (pl, pr, pt, pb) = (40.0, 8.0, 12.0, 18.0);
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (_, vals, _) in &series {
+            for &v in vals {
+                if v.is_finite() {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            return;
+        }
+        if hi - lo < 1e-6 {
+            hi += 1.0;
+            lo -= 1.0;
+        }
+        let pad = (hi - lo) * 0.12;
+        let (lo, hi) = (lo - pad, hi + pad);
+        let x_at = |i: usize, n: usize| {
+            pl + (w - pl - pr) * (i as f64 / (n.saturating_sub(1)).max(1) as f64)
+        };
+        let y_at = |v: f64| pt + (h - pt - pb) * (1.0 - (v - lo) / (hi - lo));
+        // grid lines at the labelled levels
+        cr.set_line_width(1.0);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+        cr.move_to(pl, y_at(hi) + 0.5);
+        cr.line_to(w - pr, y_at(hi) + 0.5);
+        cr.move_to(pl, y_at(lo) - 0.5);
+        cr.line_to(w - pr, y_at(lo) - 0.5);
+        let _ = cr.stroke();
+        // range + time labels
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.55);
+        cr.set_font_size(9.5);
+        let fmt = |v: f64| {
+            if unit == "°" || v.abs() >= 100.0 {
+                format!("{}", v.round())
+            } else {
+                format!("{:.1}", v)
+            }
+        };
+        cr.move_to(2.0, y_at(hi) + 3.0);
+        let _ = cr.show_text(&fmt(hi));
+        cr.move_to(2.0, y_at(lo) + 3.0);
+        let _ = cr.show_text(&fmt(lo));
+        cr.move_to(pl, h - 5.0);
+        let _ = cr.show_text("now");
+        let right = "24 h";
+        let ext = match cr.text_extents(right) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        cr.move_to(w - pr - ext.width(), h - 5.0);
+        let _ = cr.show_text(right);
+        // the series; the first one also gets a soft fill
+        for (idx, (_, vals, col)) in series.iter().enumerate() {
+            let n = vals.len();
+            if n < 2 {
+                continue;
+            }
+            if idx == 0 {
+                cr.move_to(x_at(0, n), h - pb);
+                for (i, &v) in vals.iter().enumerate() {
+                    if v.is_finite() {
+                        cr.line_to(x_at(i, n), y_at(v));
+                    }
+                }
+                cr.line_to(x_at(n - 1, n), h - pb);
+                cr.close_path();
+                cr.set_source_rgba(col.0, col.1, col.2, 0.16);
+                let _ = cr.fill();
+            }
+            cr.set_line_width(2.0);
+            cr.set_line_join(gtk::cairo::LineJoin::Round);
+            cr.set_source_rgb(col.0, col.1, col.2);
+            let mut started = false;
+            for (i, &v) in vals.iter().enumerate() {
+                if v.is_finite() {
+                    if started {
+                        cr.line_to(x_at(i, n), y_at(v));
+                    } else {
+                        cr.move_to(x_at(i, n), y_at(v));
+                        started = true;
+                    }
+                } else {
+                    started = false;
+                }
+            }
+            let _ = cr.stroke();
+        }
+    });
+    da
+}
+
+/// Colour key for line charts.
+fn legend_box(items: &[(&str, (f64, f64, f64))]) -> gtk::Box {
+    let row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(14)
+        .build();
+    for (name, col) in items {
+        let item = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(5)
+            .build();
+        let sw = gtk::DrawingArea::builder().build();
+        sw.set_size_request(12, 12);
+        sw.set_valign(gtk::Align::Center);
+        let col = *col;
+        sw.set_draw_func(move |_a, cr, w, h| {
+            cr.set_source_rgb(col.0, col.1, col.2);
+            cr.arc(w as f64 / 2.0, h as f64 / 2.0, 4.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        });
+        item.append(&sw);
+        item.append(
+            &gtk::Label::builder()
+                .label(*name)
+                .css_classes(["card-secondary"])
+                .build(),
+        );
+        row.append(&item);
+    }
+    row
+}
+
+/// Label/value row inside a detail dialog.
+fn info_row(label: &str, value: &str) -> gtk::Box {
+    let row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .margin_top(3)
+        .margin_bottom(3)
+        .build();
+    row.append(
+        &gtk::Label::builder()
+            .label(label)
+            .css_classes(["card-row-label"])
+            .xalign(0.0)
+            .hexpand(true)
+            .build(),
+    );
+    row.append(
+        &gtk::Label::builder()
+            .label(value)
+            .css_classes(["card-row-value"])
+            .xalign(1.0)
+            .build(),
+    );
+    row
+}
+
+/// Sunrise/sunset arc with the glowing sun marker; shared by the card and
+/// the detail dialog.
+fn sun_arc_widget(t_frac: f64, height: i32) -> gtk::DrawingArea {
+    let arc = gtk::DrawingArea::builder().build();
+    arc.set_size_request(-1, height);
+    arc.set_hexpand(true);
+    arc.set_draw_func(move |_a, cr, w, h| {
+        let w = w as f64;
+        let h = h as f64;
+        let line_y = h * 0.52;
+        let amp = h * 0.50;
+        let (x0, x1) = (-0.18f64, 1.18f64); // sine extends past the events
+        let px = |t: f64| (t - x0) / (x1 - x0) * w;
+        let py = |t: f64| line_y - amp * (std::f64::consts::PI * t).sin();
+        // the sun's path
+        cr.set_line_width(3.0);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.38);
+        let steps = 96.0;
+        for i in 0..=steps as i32 {
+            let t = x0 + (x1 - x0) * i as f64 / steps;
+            if i == 0 {
+                cr.move_to(px(t), py(t));
+            } else {
+                cr.line_to(px(t), py(t));
+            }
+        }
+        let _ = cr.stroke();
+        // horizon
+        cr.set_line_width(1.0);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.5);
+        cr.move_to(0.0, line_y);
+        cr.line_to(w, line_y);
+        let _ = cr.stroke();
+        // sun marker: glowing dot above the horizon, hollow ring below
+        let (sx, sy) = (px(t_frac), py(t_frac));
+        let above = (0.0..=1.0).contains(&t_frac);
+        if above {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
+            cr.arc(sx, sy, 9.5, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+            cr.arc(sx, sy, 5.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        } else {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.8);
+            cr.set_line_width(2.0);
+            cr.arc(sx, sy, 5.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+        }
+    });
+    arc
+}
+
+/// Photo texture of the moon as a cairo image surface (built once per call;
+/// cheap at 260²).
+fn moon_texture() -> Option<gtk::cairo::ImageSurface> {
+    gdk_pixbuf::Pixbuf::from_resource("/com/github/marcvernet/Weather/moon/moon.jpg")
+        .ok()
+        .and_then(|pix| {
+            let pw = pix.width() as usize;
+            let ph = pix.height() as usize;
+            let ch = pix.n_channels() as usize;
+            let rs = pix.rowstride() as usize;
+            let src = pix.read_pixel_bytes();
+            let src = src.as_ref();
+            // BGRA byte order for FORMAT_RGB24 (little-endian)
+            let mut buf = vec![255u8; pw * ph * 4];
+            for y in 0..ph {
+                for x in 0..pw {
+                    let i = y * rs + x * ch;
+                    let o = (y * pw + x) * 4;
+                    buf[o] = src[i + 2]; // B
+                    buf[o + 1] = src[i + 1]; // G
+                    buf[o + 2] = src[i]; // R
+                }
+            }
+            gtk::cairo::ImageSurface::create_for_data(
+                buf,
+                gtk::cairo::Format::Rgb24,
+                pw as i32,
+                ph as i32,
+                (pw * 4) as i32,
+            )
+            .ok()
+        })
+}
+
+/// The moon disc as a single cairo pass; `raster` paints the NASA texture
+/// (shaded by phase) while the abstract style is a flat white phase shape.
+fn moon_disc_widget(
+    phase: f64,
+    waxing: bool,
+    size: i32,
+    raster: bool,
+    tex: Option<gtk::cairo::ImageSurface>,
+) -> gtk::Widget {
+    let da = gtk::DrawingArea::builder().build();
+    da.set_size_request(size, size);
+    da.set_valign(gtk::Align::Center);
+    da.set_halign(gtk::Align::Start);
+    if raster {
+        let tex = tex.unwrap();
+        let tex_w = tex.width() as f64;
+        let tex_h = tex.height() as f64;
+        da.set_draw_func(move |_a, cr, w, h| {
+            const TAU: f64 = std::f64::consts::TAU;
+            let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+            let r = (w.min(h) as f64) / 2.0 - 3.0;
+            let theta = TAU * phase;
+            // texture clipped to the disc, scaled to the allocation
+            let _ = cr.save();
+            cr.arc(cx, cy, r, 0.0, TAU);
+            let _ = cr.clip();
+            let _ = cr.save();
+            cr.scale(w as f64 / tex_w, h as f64 / tex_h);
+            let _ = cr.set_source_surface(&tex, 0.0, 0.0);
+            let _ = cr.paint();
+            let _ = cr.restore();
+            let _ = cr.restore();
+            // shade the unlit part: disc minus lit region (even-odd)
+            let _ = cr.save();
+            cr.translate(cx, cy);
+            if !waxing {
+                cr.scale(-1.0, 1.0);
+            }
+            lit_path(cr, r, r * theta.cos());
+            cr.arc(0.0, 0.0, r, 0.0, TAU);
+            cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
+            cr.set_source_rgba(0.03, 0.04, 0.07, 0.90);
+            let _ = cr.fill();
+            let _ = cr.restore();
+            // outline ring
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.30);
+            cr.set_line_width(1.2);
+            cr.arc(cx, cy, r, 0.0, TAU);
+            let _ = cr.stroke();
+        });
+    } else {
+        da.set_draw_func(move |_a, cr, w, h| {
+            const TAU: f64 = std::f64::consts::TAU;
+            let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+            let r = (w.min(h) as f64) / 2.0 - 3.0;
+            let theta = TAU * phase;
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.30);
+            cr.set_line_width(1.2);
+            cr.arc(cx, cy, r, 0.0, TAU);
+            let _ = cr.stroke();
+            let _ = cr.save();
+            cr.translate(cx, cy);
+            if !waxing {
+                cr.scale(-1.0, 1.0); // waning: lit side on the left
+            }
+            lit_path(cr, r, r * theta.cos());
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
+            let _ = cr.fill();
+            let _ = cr.restore();
+        });
+    }
+    da.upcast()
+}
+
+/// Everything derived from the lunar data, shared by card and dialog.
+struct MoonInfo {
+    title: &'static str,
+    event: Option<(String, i64)>,
+    visible: bool,
+    big: String,
+    sub: String,
+    phase: f64,
+    illum: i64,
+    waxing: bool,
+    full_date: String,
+    next_rise: Option<(String, i64)>,
+    next_set: Option<(String, i64)>,
+}
+
+fn moon_info(fc: &Forecast) -> MoonInfo {
+    let now_m = api::iso_minutes(&fc.current.time).unwrap_or(0);
+    let next_after = |list: &[Option<String>]| -> Option<(String, i64)> {
+        list.iter().filter_map(|t| {
+            let s = t.as_ref()?;
+            let m = api::iso_minutes(s)?;
+            if m > now_m {
+                Some((s.clone(), m))
+            } else {
+                None
+            }
+        })
+        .next()
+    };
+    let next_rise = next_after(&fc.daily.moonrise);
+    let next_set = next_after(&fc.daily.moonset);
+    let (title, event, visible) = match (&next_rise, &next_set) {
+        (Some(r), Some(s)) => {
+            if r.1 <= s.1 {
+                ("Moonrise", Some(r), false)
+            } else {
+                ("Moonset", Some(s), true)
+            }
+        }
+        (Some(r), None) => ("Moonrise", Some(r), false),
+        (None, Some(s)) => ("Moonset", Some(s), true),
+        (None, None) => ("Moon", None, false),
+    };
+    let big = event.as_ref().map(|(t, _)| api::fmt_clock(t)).unwrap_or_default();
+    let sub = event
+        .as_ref()
+        .map(|(_, m)| {
+            let d = (*m - now_m).max(0);
+            format!("in {}h {:02}m", d / 60, d % 60)
+        })
+        .unwrap_or_default();
+    // WEATHER_TEST_MOON_PHASE=<0..1> overrides the phase for previews
+    // (0/1 = new, 0.25 = first quarter, 0.5 = full, >0.5 = waning).
+    let phase = match std::env::var("WEATHER_TEST_MOON_PHASE")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        Some(p) => p.clamp(0.0, 1.0),
+        None => fc.daily.moon_phase.first().copied().unwrap_or(0.0),
+    };
+    let illum = (0.5 * (1.0 - (std::f64::consts::TAU * phase).cos()) * 100.0).round() as i64;
+    // next full moon: the daily phase entry closest to 0.5
+    let full_date = fc
+        .daily
+        .moon_phase
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| fc.daily.time.get(*i).is_some())
+        .min_by(|(_, a), (_, b)| (*a - 0.5).abs().partial_cmp(&(*b - 0.5).abs()).unwrap())
+        .map(|(i, _)| api::fmt_date_short(&fc.daily.time[i]))
+        .unwrap_or_default();
+    MoonInfo {
+        title,
+        event: event.cloned(),
+        visible,
+        big,
+        sub,
+        phase,
+        illum,
+        waxing: phase < 0.5,
+        full_date,
+        next_rise,
+        next_set,
+    }
+}
+
+/// European AQI band labels (same scale as the card's colour bar).
+fn aqi_band(v: f64) -> &'static str {
+    if v <= 20.0 {
+        "Good"
+    } else if v <= 40.0 {
+        "Fair"
+    } else if v <= 60.0 {
+        "Moderate"
+    } else if v <= 80.0 {
+        "Poor"
+    } else if v <= 100.0 {
+        "Very poor"
+    } else {
+        "Extremely poor"
+    }
+}
+
+fn dew_comfort(dew_c: f64) -> &'static str {
+    if dew_c < 4.0 {
+        "Very dry air"
+    } else if dew_c < 10.0 {
+        "A little dry"
+    } else if dew_c < 13.0 {
+        "Comfortable"
+    } else if dew_c < 16.0 {
+        "Moderately humid"
+    } else if dew_c < 18.0 {
+        "Getting humid"
+    } else if dew_c < 21.0 {
+        "Very humid"
+    } else {
+        "Muggy, oppressive"
+    }
+}
+
+/// Append a card to the detail grid and make it tap-to-detail.
+fn add_card<W: IsA<gtk::Widget>>(
+    flow: &gtk::FlowBox,
+    w: &W,
+    kind: CardKind,
+    open: &Rc<dyn Fn(CardKind) + 'static>,
+) {
+    let child = gtk::FlowBoxChild::builder().child(w).build();
+    child.add_css_class("clickable-card");
+    child.set_cursor_from_name(Some("pointer"));
+    flow.append(&child);
+    let open = Rc::clone(open);
+    let g = gtk::GestureClick::new();
+    g.set_button(1);
+    g.connect_released(move |_g, _seq, _x, _y| open(kind));
+    child.add_controller(g);
+}
+
+/// Present the detail dialog for one card.
+fn show_detail(
+    parent: &adw::ApplicationWindow,
+    kind: CardKind,
+    fc: &Forecast,
+    is_f: bool,
+    start: usize,
+) {
+    let dialog = adw::Dialog::builder()
+        .title(kind.title())
+        .content_width(560)
+        .content_height(600)
+        .build();
+    let toolbar = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+    header.set_show_end_title_buttons(false);
+    header.set_show_start_title_buttons(false);
+    let close = gtk::Button::builder()
+        .icon_name("window-close-symbolic")
+        .tooltip_text("Close")
+        .build();
+    close.add_css_class("flat");
+    {
+        let d = dialog.clone();
+        close.connect_clicked(move |_| d.force_close());
+    }
+    header.pack_end(&close);
+    toolbar.add_top_bar(&header);
+    toolbar.add_css_class("detail-view");
+    let clamp = adw::Clamp::builder()
+        .maximum_size(520)
+        .margin_start(14)
+        .margin_end(14)
+        .margin_top(10)
+        .margin_bottom(18)
+        .child(&detail_body(kind, fc, is_f, start))
+        .build();
+    let scroller = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .build();
+    scroller.set_child(Some(&clamp));
+    toolbar.set_content(Some(&scroller));
+    dialog.set_child(Some(&toolbar));
+    dialog.present(Some(parent));
+}
+
+/// The dialog contents: a 24 h chart plus contextual stat rows per card.
+fn detail_body(kind: CardKind, fc: &Forecast, is_f: bool, start: usize) -> gtk::Box {
+    let body = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .build();
+    let spd_u = if is_f { "mph" } else { "km/h" };
+    let vis_scale = if is_f { 1609.34 } else { 1000.0 };
+    let vis_u = if is_f { "mi" } else { "km" };
+    let fin_min = |v: &[f64]| {
+        v.iter().cloned().filter(|x| x.is_finite()).fold(f64::INFINITY, f64::min)
+    };
+    let fin_max = |v: &[f64]| {
+        v.iter().cloned().filter(|x| x.is_finite()).fold(f64::NEG_INFINITY, f64::max)
+    };
+    match kind {
+        CardKind::FeelsLike => {
+            body.append(&legend_box(&[
+                ("Feels like", (0.98, 0.86, 0.40)),
+                ("Actual", (0.72, 0.78, 0.88)),
+            ]));
+            body.append(&line_chart(
+                &[
+                    ("feels", take24(&fc.hourly.apparent_temperature, start), (0.98, 0.86, 0.40)),
+                    ("actual", take24(&fc.hourly.temperature_2m, start), (0.72, 0.78, 0.88)),
+                ],
+                "°",
+            ));
+            body.append(&info_row(
+                "Now feels like",
+                &format!("{}°", fc.current.apparent_temperature.round()),
+            ));
+            body.append(&info_row("Actual", &format!("{}°", fc.current.temperature_2m.round())));
+            body.append(&info_row(
+                "Humidity",
+                &format!("{}%", fc.current.relative_humidity_2m.round()),
+            ));
+            body.append(&info_row(
+                "Wind",
+                &format!("{} {}", fc.current.wind_speed_10m.round(), spd_u),
+            ));
+        }
+        CardKind::Uv => {
+            let peak = fc.daily.uv_index_max.first().copied().flatten().unwrap_or(0.0);
+            body.append(&legend_box(&[("UV index", (0.98, 0.90, 0.30))]));
+            body.append(&line_chart(
+                &[("uv", take24_opt(&fc.hourly.uv_index, start), (0.98, 0.90, 0.30))],
+                "",
+            ));
+            body.append(&info_row(
+                "Now",
+                &format!(
+                    "{}",
+                    fc.hourly.uv_index.get(start).copied().flatten().unwrap_or(0.0).round()
+                ),
+            ));
+            body.append(&info_row("Peak today", &format!("{}", peak.round())));
+            body.append(&info_row("Category", api::uv_label(peak).0));
+        }
+        CardKind::AirQuality => {
+            if let Some(a) = fc.aqi.as_ref() {
+                let now16 = fc.current.time.get(0..16).unwrap_or(fc.current.time.as_str());
+                let base = a
+                    .hourly
+                    .time
+                    .iter()
+                    .position(|t| t.as_str() >= now16)
+                    .unwrap_or(0);
+                let series: Vec<f64> = a
+                    .hourly
+                    .european_aqi
+                    .iter()
+                    .skip(base)
+                    .take(24)
+                    .map(|v| v.unwrap_or(f64::NAN))
+                    .collect();
+                let has_series = series.iter().any(|v| v.is_finite());
+                if has_series {
+                    body.append(&legend_box(&[("European AQI", (0.55, 0.90, 0.50))]));
+                    body.append(&line_chart(&[("aqi", series, (0.55, 0.90, 0.50))], ""));
+                }
+                let cur = &a.current;
+                if let Some(v) = cur.european_aqi {
+                    body.append(&info_row("Now", &format!("{} · {}", v.round(), aqi_band(v))));
+                }
+                if let Some(v) = cur.pm2_5 {
+                    body.append(&info_row("PM2.5", &format!("{:.1} µg/m³", v)));
+                }
+                if let Some(v) = cur.pm10 {
+                    body.append(&info_row("PM10", &format!("{:.1} µg/m³", v)));
+                }
+                if let Some(v) = cur.ozone {
+                    body.append(&info_row("Ozone", &format!("{:.1} µg/m³", v)));
+                }
+                if let Some(v) = cur.nitrogen_dioxide {
+                    body.append(&info_row("NO₂", &format!("{:.1} µg/m³", v)));
+                }
+                if !has_series && cur.european_aqi.is_none() {
+                    body.append(
+                        &gtk::Label::builder()
+                            .label("Air quality data unavailable.")
+                            .css_classes(["card-secondary"])
+                            .xalign(0.0)
+                            .build(),
+                    );
+                }
+            } else {
+                body.append(
+                    &gtk::Label::builder()
+                        .label("Air quality data unavailable.")
+                        .css_classes(["card-secondary"])
+                        .xalign(0.0)
+                        .build(),
+                );
+            }
+        }
+        CardKind::Wind => {
+            let gusts = take24_opt(&fc.hourly.wind_gusts_10m, start);
+            body.append(&legend_box(&[
+                ("Wind speed", (0.55, 0.85, 1.0)),
+                ("Gusts", (0.98, 0.62, 0.30)),
+            ]));
+            body.append(&line_chart(
+                &[
+                    ("wind", take24(&fc.hourly.wind_speed_10m, start), (0.55, 0.85, 1.0)),
+                    ("gusts", gusts.clone(), (0.98, 0.62, 0.30)),
+                ],
+                "",
+            ));
+            body.append(&info_row(
+                "Now",
+                &format!("{} {}", fc.current.wind_speed_10m.round(), spd_u),
+            ));
+            if let Some(g) = fc.current.wind_gusts_10m {
+                body.append(&info_row("Gusting to", &format!("{} {}", g.round(), spd_u)));
+            }
+            body.append(&info_row(
+                "Direction",
+                &format!(
+                    "{} ({}°)",
+                    api::compass(fc.current.wind_direction_10m),
+                    fc.current.wind_direction_10m.round()
+                ),
+            ));
+            let hg = fin_max(&gusts);
+            if hg.is_finite() {
+                body.append(&info_row(
+                    "Peak gusts, next 24 h",
+                    &format!("{} {}", hg.round(), spd_u),
+                ));
+            }
+        }
+        CardKind::Humidity => {
+            let rh = take24_opt(&fc.hourly.relative_humidity_2m, start);
+            body.append(&legend_box(&[("Relative humidity", (0.55, 0.85, 1.0))]));
+            body.append(&line_chart(
+                &[("rh", rh.clone(), (0.55, 0.85, 1.0))],
+                "%",
+            ));
+            body.append(&info_row(
+                "Now",
+                &format!("{}%", fc.current.relative_humidity_2m.round()),
+            ));
+            body.append(&info_row(
+                "Dew point",
+                &format!("{}°", fc.current.dew_point_2m.round()),
+            ));
+            let (lo, hi) = (fin_min(&rh), fin_max(&rh));
+            if lo.is_finite() && hi.is_finite() {
+                body.append(&info_row(
+                    "Next 24 h",
+                    &format!("{}–{}%", lo.round(), hi.round()),
+                ));
+            }
+        }
+        CardKind::Pressure => {
+            let p = take24_opt(&fc.hourly.pressure_msl, start);
+            body.append(&legend_box(&[("Pressure", (0.62, 0.80, 0.95))]));
+            body.append(&line_chart(&[("pressure", p.clone(), (0.62, 0.80, 0.95))], " hPa"));
+            body.append(&info_row(
+                "Now",
+                &format!("{} hPa", fc.current.pressure_msl.round()),
+            ));
+            let now_p = fc.hourly.pressure_msl.get(start).and_then(|v| *v);
+            let then_p = fc.hourly.pressure_msl.get(start.saturating_sub(6)).and_then(|v| *v);
+            if let (Some(n), Some(t)) = (now_p, then_p) {
+                let d = n - t;
+                let (arrow, word) = if d > 1.0 {
+                    ("↑", "Rising")
+                } else if d < -1.0 {
+                    ("↓", "Falling")
+                } else {
+                    ("→", "Steady")
+                };
+                body.append(&info_row(
+                    "Past 6 h",
+                    &format!("{} {:+.0} hPa · {}", arrow, d, word),
+                ));
+            }
+            let (lo, hi) = (fin_min(&p), fin_max(&p));
+            if lo.is_finite() && hi.is_finite() {
+                body.append(&info_row(
+                    "Next 24 h",
+                    &format!("{}–{} hPa", lo.round(), hi.round()),
+                ));
+            }
+        }
+        CardKind::Visibility => {
+            let v: Vec<f64> = take24_opt(&fc.hourly.visibility, start)
+                .iter()
+                .map(|x| if x.is_finite() { x / vis_scale } else { *x })
+                .collect();
+            body.append(&legend_box(&[("Visibility", (0.75, 0.85, 0.95))]));
+            body.append(&line_chart(&[("visibility", v.clone(), (0.75, 0.85, 0.95))], ""));
+            let cur = fc.hourly.visibility.get(start).and_then(|v| *v).unwrap_or(16_000.0)
+                / vis_scale;
+            body.append(&info_row("Now", &format!("{:.1} {}", cur, vis_u)));
+            let (lo, hi) = (fin_min(&v), fin_max(&v));
+            if lo.is_finite() {
+                body.append(&info_row("Lowest 24 h", &format!("{:.1} {}", lo, vis_u)));
+            }
+            if hi.is_finite() {
+                body.append(&info_row("Highest 24 h", &format!("{:.1} {}", hi, vis_u)));
+            }
+        }
+        CardKind::DewPoint => {
+            body.append(&legend_box(&[
+                ("Dew point", (0.55, 0.80, 0.95)),
+                ("Air temperature", (1.0, 0.84, 0.40)),
+            ]));
+            body.append(&line_chart(
+                &[
+                    ("dew", take24(&fc.hourly.dew_point_2m, start), (0.55, 0.80, 0.95)),
+                    ("air", take24(&fc.hourly.temperature_2m, start), (1.0, 0.84, 0.40)),
+                ],
+                "°",
+            ));
+            let dew = fc.current.dew_point_2m;
+            let dew_c = if is_f { (dew - 32.0) * 5.0 / 9.0 } else { dew };
+            body.append(&info_row("Now", &format!("{}°", dew.round())));
+            body.append(&info_row("Comfort", dew_comfort(dew_c)));
+            body.append(&info_row(
+                "Air temperature",
+                &format!("{}°", fc.current.temperature_2m.round()),
+            ));
+        }
+        CardKind::Sun => {
+            let hm = |s: &str| -> Option<u32> {
+                let t = s.get(11..16)?;
+                let h: u32 = t.get(0..2)?.parse().ok()?;
+                let m: u32 = t.get(3..5)?.parse().ok()?;
+                Some(h * 60 + m)
+            };
+            let sr = fc.daily.sunrise.first().and_then(|s| hm(s));
+            let ss = fc.daily.sunset.first().and_then(|s| hm(s));
+            let nw = hm(&fc.current.time);
+            let t_frac = match (sr, ss, nw) {
+                (Some(sr0), Some(_), Some(n)) if n < sr0 => -0.14,
+                (Some(_), Some(_), Some(n)) if Some(n) >= ss => 1.14,
+                (Some(sr0), Some(ss0), Some(n)) => {
+                    ((n - sr0) as f64 / (ss0 - sr0).max(1) as f64).clamp(0.0, 1.0)
+                }
+                _ => 0.5,
+            };
+            body.append(&sun_arc_widget(t_frac, 130));
+            let fmt = |s: &Option<String>| s.as_deref().map(api::fmt_clock).unwrap_or_default();
+            body.append(&info_row(
+                "Sunrise",
+                &fmt(&fc.daily.sunrise.first().cloned()),
+            ));
+            body.append(&info_row("Sunset", &fmt(&fc.daily.sunset.first().cloned())));
+            let dur = |s: f64| {
+                format!(
+                    "{} h {:02} m",
+                    (s / 3600.0).floor() as i64,
+                    (s / 60.0).round() as i64 % 60
+                )
+            };
+            let daylight = *fc.daily.daylight_duration.first().unwrap_or(&0.0);
+            let sunshine = *fc.daily.sunshine_duration.first().unwrap_or(&0.0);
+            if daylight > 0.0 {
+                body.append(&info_row("Day length", &dur(daylight)));
+            }
+            if sunshine > 0.0 {
+                body.append(&info_row("Sunshine today", &format!("{:.1} h", sunshine / 3600.0)));
+            }
+        }
+        CardKind::Moon => {
+            let mi = moon_info(fc);
+            let moon_style =
+                std::env::var("WEATHER_MOON_STYLE").unwrap_or_else(|_| "raster".into());
+            let tex = if moon_style == "raster" { moon_texture() } else { None };
+            let disc = moon_disc_widget(mi.phase, mi.waxing, 170, tex.is_some(), tex);
+            disc.set_halign(gtk::Align::Center);
+            body.append(&disc);
+            body.append(&info_row("Illumination", &format!("{}%", mi.illum)));
+            body.append(&info_row(
+                "Position",
+                if mi.visible { "Above horizon" } else { "Below horizon" },
+            ));
+            if let Some((t, _)) = mi.next_rise.as_ref() {
+                body.append(&info_row("Next moonrise", &api::fmt_clock(t)));
+            }
+            if let Some((t, _)) = mi.next_set.as_ref() {
+                body.append(&info_row("Next moonset", &api::fmt_clock(t)));
+            }
+            body.append(&info_row("Full moon", &mi.full_date));
+        }
+        CardKind::Rain => {
+            let pop = take24_opt(&fc.hourly.precipitation_probability, start);
+            body.append(&legend_box(&[("Chance of precipitation", (0.35, 0.62, 0.98))]));
+            body.append(&line_chart(&[("pop", pop.clone(), (0.35, 0.62, 0.98))], "%"));
+            let pmax = fin_max(&pop);
+            if pmax.is_finite() {
+                body.append(&info_row("Peak today", &format!("{}%", pmax.round())));
+            }
+            let mm = fc.daily.precipitation_sum.first().copied().flatten().unwrap_or(0.0);
+            body.append(&info_row("Total today", &format!("{:.1} mm", mm)));
+            let hrs = *fc.daily.precipitation_hours.first().unwrap_or(&0.0);
+            body.append(&info_row("Duration", &format!("{} h", hrs.round())));
+        }
+    }
+    body
+}
+
+fn card(title: &str, value: &str, secondary: &str) -> gtk::Box {
+    let value_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .build();
+    value_box.append(
+        &gtk::Label::builder()
+            .label(value)
+            .css_classes(["card-value"])
+            .xalign(0.0)
+            .build(),
+    );
+    if !secondary.is_empty() {
+        value_box.append(
+            &gtk::Label::builder()
+                .label(secondary)
+                .css_classes(["card-secondary"])
+                .xalign(0.0)
+                .wrap(true)
+                .build(),
+        );
+    }
+    card_widget(title, &value_box)
+}
+
+fn card_widget(title: &str, content: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let box_ = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .css_classes(["weather-card"])
+        .build();
+    box_.append(
+        &gtk::Label::builder()
+            .label(title)
+            .css_classes(["card-title"])
+            .xalign(0.0)
+            .build(),
+    );
+    box_.append(content);
+    box_
+}
+
+fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w / 2.0).min(h / 2.0);
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+    cr.arc(x + r, y + h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    cr.arc(
+        x + r,
+        y + r,
+        r,
+        std::f64::consts::PI,
+        3.0 * std::f64::consts::FRAC_PI_2,
+    );
+    cr.close_path();
+}

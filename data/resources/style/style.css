@@ -1,0 +1,352 @@
+/* ============================================================
+   Weather — Apple-Weather-inspired theme
+   ============================================================ */
+
+/* The window itself is transparent so the condition gradient
+   painted by the background stack shows through. */
+window.weather-window {
+  background: none;
+}
+window.weather-window background,
+window.weather-window > * {
+  background: none;
+}
+
+/* ---------- Condition gradients ---------- */
+.weather-bg {
+  background-image: linear-gradient(180deg, #1762a8 0%, #4b9fd6 55%, #8ec7ec 100%);
+}
+
+.bg-clear-day {
+  background-image: linear-gradient(180deg, #1258a0 0%, #3f97d4 55%, #9ccdf0 100%);
+}
+.bg-clear-night {
+  background-image: linear-gradient(180deg, #050e1d 0%, #0d2444 55%, #2a4d72 100%);
+}
+.bg-cloudy-day {
+  background-image: linear-gradient(180deg, #47586a 0%, #6d7f91 55%, #a3aeba 100%);
+}
+.bg-cloudy-night {
+  background-image: linear-gradient(180deg, #10161f 0%, #232e3b 55%, #46525f 100%);
+}
+.bg-rain-day {
+  background-image: linear-gradient(180deg, #2f4256 0%, #51687e 55%, #7d93a8 100%);
+}
+.bg-rain-night {
+  background-image: linear-gradient(180deg, #0a121b 0%, #22313f 55%, #3f5163 100%);
+}
+.bg-thunder {
+  background-image: linear-gradient(180deg, #151726 0%, #33355a 60%, #5a5a82 100%);
+}
+.bg-snow-day {
+  background-image: linear-gradient(180deg, #5d748c 0%, #8ea5bb 55%, #d3dde8 100%);
+}
+.bg-snow-night {
+  background-image: linear-gradient(180deg, #1a2330 0%, #35455a 55%, #5d7186 100%);
+}
+.bg-fog {
+  background-image: linear-gradient(180deg, #5b6672 0%, #7f8a96 55%, #b3bcc6 100%);
+}
+
+/* ---------- Header / typography ---------- */
+.city-label {
+  font-size: 20px;
+  font-weight: 800;
+  color: #ffffff;
+}
+.condition-label {
+  font-size: 17px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.92);
+}
+.current-temp {
+  font-size: 88px;
+  font-weight: 200;
+  color: #ffffff;
+  letter-spacing: -3px;
+}
+.hilo-label {
+  font-size: 16px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.95);
+}
+
+/* Everything inside the scroll area defaults to white text. */
+.weather-page,
+.weather-page * {
+  color: #ffffff;
+}
+.dim {
+  color: rgba(255, 255, 255, 0.72);
+  font-weight: 500;
+}
+.section-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.86);
+  letter-spacing: 0.2px;
+}
+
+/* ---------- Cards (glass tiles) ---------- */
+/* Dark tinted glass: on the lightest gradients (fog, snow by day) a white
+   wash would leave the white text at ~1.6:1, so the tiles go the other way. */
+.weather-card {
+  background: rgba(9, 15, 23, 0.34);
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  padding: 14px 16px;
+  /* lets the FlowBox reflow 2 -> 3 -> 4 columns as the window widens */
+  min-width: 168px;
+}
+/* tappable detail cards: subtle lift on hover */
+flowbox flowboxchild.clickable-card .weather-card {
+  transition: background-color 160ms ease;
+}
+flowbox flowboxchild.clickable-card:hover .weather-card {
+  background: rgba(255, 255, 255, 0.14);
+}
+.weather-card label.card-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.82);
+}
+.card-value {
+  font-size: 26px;
+  font-weight: 500;
+  color: #ffffff;
+}
+.card-value-sm {
+  font-size: 17px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.95);
+}
+.card-secondary {
+  font-size: 13px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.8);
+}
+.card-row-label {
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+}
+.card-row-value {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+/* ---------- Precipitation forecast banner ---------- */
+.banner-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: #ffffff;
+  padding: 7px 13px;
+  border-radius: 11px;
+  background-color: rgba(0, 0, 0, 0.36);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+/* ---------- Card detail dialogs ---------- */
+/* The dialog floats over the gradient but lives outside .weather-page, so
+   its colours have to be spelled out (the system theme may be light). */
+toolbarview.detail-view {
+  background-color: #141d28;
+  color: #ffffff;
+}
+toolbarview.detail-view headerbar {
+  background: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+toolbarview.detail-view label {
+  color: #ffffff;
+}
+toolbarview.detail-view .card-secondary {
+  color: rgba(255, 255, 255, 0.68);
+}
+toolbarview.detail-view button {
+  color: #ffffff;
+}
+
+/* ---------- Hourly strip ---------- */.hourly-cell {
+  min-width: 54px;
+  padding: 8px 4px;
+  border-radius: 14px;
+}
+.hourly-cell.now {
+  background: rgba(255, 255, 255, 0.2);
+}
+.hourly-time {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.92);
+}
+.hourly-temp {
+  font-size: 16.5px;
+  font-weight: 700;
+  color: #ffffff;
+}
+.hourly-pop {
+  font-size: 12px;
+  font-weight: 700;
+  color: #bfe3ff;
+}
+.hourly-pop-hot {
+  color: #ffd27f;
+}
+
+/* segmented Conditions / Precipitation / Wind toggle */
+.hourly-toggle button {
+  min-height: 0;
+  min-width: 0;
+  padding: 5px 13px;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  outline: none;
+  background: rgba(255, 255, 255, 0.13);
+  color: rgba(255, 255, 255, 0.75);
+  -gtk-icon-shadow: none;
+}
+.hourly-toggle:first-child {
+  border-top-left-radius: 999px;
+  border-bottom-left-radius: 999px;
+}
+.hourly-toggle:last-child {
+  border-top-right-radius: 999px;
+  border-bottom-right-radius: 999px;
+}
+.hourly-toggle button:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+.hourly-toggle button:checked {
+  background: rgba(255, 255, 255, 0.34);
+  color: #ffffff;
+}
+
+/* ---------- Daily rows ---------- */
+.day-name {
+  font-size: 15.5px;
+  font-weight: 600;
+  min-width: 58px;
+  color: #ffffff;
+}
+.day-temp {
+  font-size: 15.5px;
+  font-weight: 600;
+  min-width: 38px;
+  color: rgba(255, 255, 255, 0.95);
+}
+.day-pop {
+  font-size: 13px;
+  font-weight: 700;
+  color: #bfe3ff;
+  min-width: 34px;
+}
+
+/* ---------- Pills & badges ---------- */
+.uv-pill {
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-weight: 700;
+}
+.pill-low      { background: #2ea86a; }
+.pill-moderate { background: #d8b52c; color: #3a3000; }
+.pill-high     { background: #e08c28; }
+.pill-veryhigh { background: #d94b4b; }
+.pill-extreme  { background: #8d42c9; }
+
+/* ---------- Loading / empty states ---------- */
+.loading-label {
+  font-size: 15px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.85);
+}
+spinner {
+  color: #ffffff;
+}
+
+/* ---------- Popovers ---------- */
+.section-header {
+  font-size: 11.5px;
+  font-weight: 800;
+  opacity: 0.6;
+}
+
+/* ---------- Daily footnote (mode-aware line under the 10-day list) ---------- */
+.hourly-note {
+  margin-top: 2px;
+}
+
+/* GTK4 no longer styles the legacy .dim-label class, so spell it out. */
+.dim-label {
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 13px;
+}
+
+/* ---------- Sidebar (locations list) ---------- */
+/* The split view's pane paints its own opaque theme background; kill it so
+   the condition gradient (window-root overlay) shows through. */
+window.weather-window splitview > pane,
+window.weather-window .sidebar-pane {
+  background: none;
+}
+.sidebar {
+  /* let the condition gradient show through, with just a hint of tint
+     to keep the white text and rows readable */
+  background: rgba(0, 0, 0, 0.2);
+}
+.sidebar label {
+  color: #ffffff;
+}
+.sidebar button {
+  color: rgba(255, 255, 255, 0.95);
+  background: none;
+  box-shadow: none;
+}
+.sidebar button:hover {
+  background: alpha(#ffffff, 0.14);
+  border-radius: 9px;
+}
+.sidebar-row-selected {
+  background: alpha(#ffffff, 0.18);
+  border-radius: 12px;
+}
+
+/* ---------- Daily row separators ---------- */
+.row-sep {
+  opacity: 0.25;
+}
+
+/* Header buttons on gradient */
+window.weather-window headerbar button,
+window.weather-window headerbar menubutton > button {
+  color: #ffffff;
+  background: none;
+  box-shadow: none;
+}
+window.weather-window headerbar button:hover,
+window.weather-window headerbar menubutton > button:hover {
+  background: alpha(#ffffff, 0.18);
+}
+window.weather-window headerbar button:active,
+window.weather-window headerbar menubutton > button:active {
+  background: alpha(#ffffff, 0.28);
+}
+
+/* ---------- Data-source credit ---------- */
+/* A quiet footer, not a blue hyperlink: the page is the hero, the credit is
+   an acknowledgment. It still opens the provider's site when clicked. */
+.data-source {
+  font-size: 12px;
+  opacity: 0.62;
+}
+.data-source:hover {
+  opacity: 0.9;
+}
+.data-source > label {
+  color: #ffffff;
+  text-decoration-line: none;
+}
