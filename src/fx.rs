@@ -179,6 +179,49 @@ fn make_puff() -> gtk::cairo::ImageSurface {
     surf
 }
 
+/// The NASA photo was spot-metered for the sunlit highlands: a brutal
+/// 77-point standard deviation of crater and mare contrast. The moon you
+/// actually look up at is a soft silver disc with barely-there mottling,
+/// so the sky compresses the texture toward its own mean exposure (the
+/// measured mean of moon.jpg) and lifts it slightly towards silver. The
+/// moon card keeps the full-contrast photo — up close, detail is the point.
+/// Takes the surface by value: cairo only hands out pixel data to the one
+/// Rust handle that owns the buffer.
+fn soften_moon(tex: gtk::cairo::ImageSurface) -> gtk::cairo::ImageSurface {
+    const MEAN: f64 = 137.0; // measured mean of the texture
+    const KEEP: f64 = 0.32; // how much crater contrast survives
+    const SILVER: f64 = 0.18; // a lift towards white, like earthshine
+    let (w, h) = (tex.width(), tex.height());
+    let mut src = tex;
+    let sw = src.stride() as usize;
+    let owned: Option<Vec<u8>> = src.data().ok().map(|d| d.to_vec());
+    let src_data = match owned {
+        Some(d) => d,
+        None => return src,
+    };
+    let (wu, hu) = (w as usize, h as usize);
+    let dw = wu * 4;
+    let mut buf = vec![255u8; wu * hu * 4];
+    for y in 0..hu {
+        for x in 0..wu {
+            let s = y * sw + x * 4;
+            let d = y * dw + x * 4;
+            for c in 0..3 {
+                let v = src_data[s + c] as f64;
+                let v = MEAN + (v - MEAN) * KEEP;
+                let v = v + (255.0 - v) * SILVER;
+                buf[d + c] = v.clamp(0.0, 255.0) as u8;
+            }
+            buf[d + 3] = 255;
+        }
+    }
+    match gtk::cairo::ImageSurface::create_for_data(buf, gtk::cairo::Format::ARgb32, w, h, dw as i32)
+    {
+        Ok(surf) => surf,
+        Err(_) => src,
+    }
+}
+
 impl FxState {
     fn animations_enabled() -> bool {
         gtk::Settings::default()
@@ -775,7 +818,7 @@ impl WeatherFx {
             return;
         };
         s.moon = Some(SkyMoon {
-            tex,
+            tex: soften_moon(tex),
             phase,
             disc: RefCell::new(None),
         });
@@ -912,6 +955,31 @@ mod tests {
         // a new moon is not a grey disc: it is nothing at all
         let s = moon(Effect::Stars, true, 0.02);
         assert_eq!(box_lit(&s, 40), 0, "new moons do not show");
+    }
+
+    /// The sky moon is spot-metered down: the photo's brutal crater contrast
+    /// must flatten to a soft silver disc's gentle mottling, but the mottling
+    /// must survive — a flat grey coin would be wrong too.
+    #[test]
+    fn the_sky_moon_is_spot_metered_down() {
+        use gtk::cairo::{Context, Format, ImageSurface};
+        let tex = ImageSurface::create(Format::ARgb32, 2, 1).unwrap();
+        {
+            let cr = Context::new(&tex).unwrap();
+            cr.set_source_rgb(20.0 / 255.0, 20.0 / 255.0, 20.0 / 255.0);
+            let _ = cr.paint(); // a dark mare
+            cr.set_source_rgb(250.0 / 255.0, 250.0 / 255.0, 250.0 / 255.0);
+            cr.rectangle(1.0, 0.0, 1.0, 1.0);
+            let _ = cr.fill(); // a bright highland
+        }
+        tex.flush();
+        let mut soft = soften_moon(tex);
+        let d = soft.data().unwrap().to_vec();
+        let (mare, high) = (d[0] as i32, d[4] as i32);
+        assert!(high - mare < 110, "craters should soften: {mare}->{high}");
+        assert!(mare > 90 && high > 150, "the disc must stay silver: {mare}/{high}");
+        assert!(high > mare, "mottling survives: {mare} vs {high}");
+        assert_eq!(d[3], 255, "the disc stays opaque");
     }
 
     /// A field that quietly stops moving is a cheap but invisible regression.
