@@ -101,14 +101,19 @@ struct Particle {
 
 /// The moon in the night sky: the same NASA texture the moon card uses,
 /// masked to tonight's phase and hung at the angle the moon actually
-/// tilts to. The disc is static, so the composited result is cached and
-/// only rebuilt when the phase, the tilt or the size really changed.
+/// tilts to. The maria and the terminator hang independently — the tilt
+/// turns the face, the sun angle turns the shadow. The disc is static, so
+/// the composited result is cached and only rebuilt when the phase, the
+/// two angles or the size really changed.
 struct SkyMoon {
     tex: gtk::cairo::ImageSurface,
     phase: f64,
+    /// clockwise rotation of the maria (selenographic north)
     tilt: f64,
-    /// Cached feathered disc: (radius px, phase bucket, tilt bucket, surface).
-    disc: RefCell<Option<(i32, i32, i32, gtk::cairo::ImageSurface)>>,
+    /// clockwise rotation putting +x on the sun, so the terminator follows
+    sun: f64,
+    /// Cached feathered disc: (radius, phase, tilt, sun buckets, surface).
+    disc: RefCell<Option<(i32, i32, i32, i32, gtk::cairo::ImageSurface)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -530,8 +535,9 @@ impl FxState {
         let rb = r.round() as i32;
         let pb = (m.phase * 360.0).round() as i32;
         let tb = (m.tilt * 200.0).round() as i32;
-        if let Some((ob, op, ot, surf)) = &*m.disc.borrow() {
-            if *ob == rb && *op == pb && *ot == tb {
+        let sb = (m.sun * 200.0).round() as i32;
+        if let Some((ob, op, ot, os, surf)) = &*m.disc.borrow() {
+            if *ob == rb && *op == pb && *ot == tb && *os == sb {
                 return surf.clone();
             }
         }
@@ -560,13 +566,11 @@ impl FxState {
             // the night side: shaded, never cut away — stars stay behind
             // it — in earthshine, the faint glow light bounces off the
             // Earth onto the moon's dark half: a shade *brighter* than the
-            // sky around it, so it reads as a soft disc, not a black cut
+            // sky around it, so it reads as a soft disc, not a black cut.
+            // It turns to the sun on its own axis, not with the maria.
             let _ = cr.save();
             cr.translate(c, c);
-            cr.rotate(m.tilt);
-            if m.phase > 0.5 {
-                cr.scale(-1.0, 1.0); // waning: lit side on the left
-            }
+            cr.rotate(m.sun);
             crate::window::shade_night_side(
                 &cr,
                 r,
@@ -586,7 +590,7 @@ impl FxState {
             let _ = cr.restore();
         }
         surf.flush();
-        *m.disc.borrow_mut() = Some((rb, pb, tb, surf.clone()));
+        *m.disc.borrow_mut() = Some((rb, pb, tb, sb, surf.clone()));
         surf
     }
 
@@ -732,7 +736,12 @@ impl WeatherFx {
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
             {
-                this.set_moon(p, 0.0);
+                this.set_moon(
+                    p,
+                    0.0,
+                    if p <= 0.5 { 0.0 } else { std::f64::consts::PI },
+                    45.0,
+                );
             }
         }
 
@@ -814,18 +823,34 @@ impl WeatherFx {
     }
 
     /// Tonight's moon for the night sky: Open-Meteo's lunar phase (0/1 =
-    /// new, 0.25 = first quarter, 0.5 = full, >0.5 = waning) and the
-    /// apparent tilt of the terminator for this observer at this hour. The
-    /// field decides on its own when to show it: clear nights in full, a
-    /// faint ghost behind night clouds, and not at all when it is raining,
-    /// snowing, thundering, foggy or daylight.
-    pub fn set_moon(&self, phase: f64, tilt: f64) {
+    /// new, 0.25 = first quarter, 0.5 = full, >0.5 = waning), the angle the
+    /// maria hang at, the angle of the sun that the terminator turns to and
+    /// the moon's altitude above this city's horizon — all four from
+    /// `window::moon_geometry`. The field decides on its own when to show
+    /// it: clear nights in full, a faint ghost behind night clouds, and not
+    /// at all when it is raining, snowing, thundering, foggy, daylight, or
+    /// simply below the horizon (the moon card still shows the phase).
+    pub fn set_moon(&self, phase: f64, tilt: f64, sun: f64, altitude: f64) {
         let phase = phase.rem_euclid(1.0);
         let mut s = self.state.borrow_mut();
+        if altitude <= 0.0 {
+            // The moon is under. A crescent that has already set, or has
+            // not risen yet, is not in tonight's sky — painting it anyway
+            // was the old celestial-pole model's other tell.
+            if s.moon.take().is_some() {
+                drop(s);
+                self.area.queue_draw();
+                self.serial.set(self.serial.get().wrapping_add(1));
+            }
+            return;
+        }
         if let Some(m) = &s.moon {
             // The same night at the same hour (an hourly refetch of a still
             // moon) — keep the cached disc, paint nothing new.
-            if (m.phase - phase).abs() < 0.004 && (m.tilt - tilt).abs() < 0.01 {
+            if (m.phase - phase).abs() < 0.004
+                && (m.tilt - tilt).abs() < 0.01
+                && (m.sun - sun).abs() < 0.01
+            {
                 return;
             }
         }
@@ -836,6 +861,7 @@ impl WeatherFx {
             tex: soften_moon(tex),
             phase,
             tilt,
+            sun,
             disc: RefCell::new(None),
         });
         drop(s);
@@ -931,6 +957,7 @@ mod tests {
                 tex,
                 phase,
                 tilt: 0.0,
+                sun: 0.0,
                 disc: RefCell::new(None),
             });
             s
@@ -994,6 +1021,7 @@ mod tests {
             tex,
             phase: 0.25,
             tilt: 0.0,
+            sun: 0.0, // +x on the sun: the right side is lit
             disc: RefCell::new(None),
         });
         let mut surf = ImageSurface::create(Format::ARgb32, 400, 300).unwrap();
@@ -1245,6 +1273,12 @@ mod tests {
                 tex: tex.clone(),
                 phase,
                 tilt: 0.0,
+                // the waxing side (+x) faces the sun; waning turns it left
+                sun: if phase <= 0.5 {
+                    0.0
+                } else {
+                    std::f64::consts::PI
+                },
                 disc: RefCell::new(None),
             };
             let surf = s.moon_disc(&m, 30.0);

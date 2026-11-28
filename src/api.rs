@@ -221,6 +221,11 @@ pub struct Forecast {
     pub daily: Daily,
     #[serde(default)]
     pub minutely_15: Minutely15,
+    /// The forecast's timezone offset (Open-Meteo, `timezone=auto`). The
+    /// moon's hang angle needs the true UTC instant, and the city's local
+    /// clock is all the raw times carry.
+    #[serde(default)]
+    pub utc_offset_seconds: i64,
     /// Filled by fetch_forecast from the air-quality endpoint.
     #[serde(default)]
     pub aqi: Option<Aqi>,

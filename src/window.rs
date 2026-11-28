@@ -1424,7 +1424,10 @@ impl WeatherWindow {
             self.set_bg(sky, intensity);
             // The visible city also owns the night-sky moon; the field hides
             // it itself for rain, snow, thunder, fog and daylight.
-            self.fx.set_moon(moon_phase_of(fc), moon_tilt(fc, page.location.latitude));
+            let (mtilt, msun, malt) =
+                moon_geometry(fc, page.location.latitude, page.location.longitude);
+            self.fx
+                .set_moon(moon_phase_of(fc), mtilt, msun, malt);
         }
 
         let inner = gtk::Box::builder()
@@ -2800,14 +2803,9 @@ impl WeatherWindow {
         // WEATHER_MOON_STYLE=abstract for the flat vector moon; default raster
         let moon_style = std::env::var("WEATHER_MOON_STYLE").unwrap_or_else(|_| "raster".into());
         let tex = if moon_style == "raster" { moon_texture() } else { None };
-        let disc_widget = moon_disc_widget(
-            mi.phase,
-            mi.waxing,
-            92,
-            tex.is_some(),
-            tex,
-            moon_tilt(fc, page.location.latitude),
-        );
+        let (mtilt, msun, _) =
+            moon_geometry(fc, page.location.latitude, page.location.longitude);
+        let disc_widget = moon_disc_widget(mi.phase, 92, tex.is_some(), tex, mtilt, msun);
         moon_body.append(&disc_widget);
         let moon_info = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -3225,15 +3223,17 @@ pub(crate) fn moon_texture() -> Option<gtk::cairo::ImageSurface> {
 
 /// The moon disc as a single cairo pass; `raster` paints the NASA texture
 /// (shaded by phase) while the abstract style is a flat white phase shape.
-/// `tilt` rotates the whole disc — maria and terminator together — to the
-/// angle the moon actually hangs at in the local sky.
+/// `tilt` is the angle selenographic north hangs at (it rotates the maria);
+/// `sun` is the angle of the sun (it rotates the terminator). They come
+/// from `moon_geometry` and move independently — which is the whole
+/// difference between a moon and a moon-coloured clock hand.
 fn moon_disc_widget(
     phase: f64,
-    waxing: bool,
     size: i32,
     raster: bool,
     tex: Option<gtk::cairo::ImageSurface>,
     tilt: f64,
+    sun: f64,
 ) -> gtk::Widget {
     let da = gtk::DrawingArea::builder().build();
     da.set_size_request(size, size);
@@ -3248,8 +3248,8 @@ fn moon_disc_widget(
             let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
             let r = (w.min(h) as f64) / 2.0 - 3.0;
             let theta = TAU * phase;
-            // The near side never flips: the maria hang at the sky's angle,
-            // north up, whether the moon is waxing or waning.
+            // The maria hang at their own angle: north points wherever the
+            // ecliptic north points in this city's sky, never mirrored.
             let _ = cr.save();
             cr.translate(cx, cy);
             cr.rotate(tilt);
@@ -3263,17 +3263,14 @@ fn moon_disc_widget(
             let _ = cr.paint();
             let _ = cr.restore();
             let _ = cr.restore();
-            // The shadow is the only thing that changes sides: it faces
-            // away from the sun, so a waning moon keeps its geography and
-            // simply loses the right-hand half of its light. The night
+            // The shadow turns to the sun on its own axis — the illuminated
+            // limb faces the sun whatever the maria are doing. The night
             // side is veiled, never blacked out: the maria keep showing
             // through like the reference moon.
             let _ = cr.save();
-            if !waxing {
-                cr.scale(-1.0, 1.0);
-            }
+            cr.translate(cx, cy);
+            cr.rotate(sun);
             shade_night_side(cr, r, r * theta.cos(), (0.05, 0.08, 0.16), 0.62);
-            let _ = cr.restore();
             let _ = cr.restore();
             // no outline ring: an opaque textured disc draws its own edge
         });
@@ -3289,10 +3286,7 @@ fn moon_disc_widget(
             let _ = cr.stroke();
             let _ = cr.save();
             cr.translate(cx, cy);
-            cr.rotate(tilt);
-            if !waxing {
-                cr.scale(-1.0, 1.0); // waning: lit side on the left
-            }
+            cr.rotate(sun);
             lit_path(cr, r, r * theta.cos());
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
             let _ = cr.fill();
@@ -3339,7 +3333,6 @@ struct MoonInfo {
     sub: String,
     phase: f64,
     illum: i64,
-    waxing: bool,
     full_date: String,
     next_rise: Option<(String, i64)>,
     next_set: Option<(String, i64)>,
@@ -3354,35 +3347,116 @@ fn moon_phase_of(fc: &Forecast) -> f64 {
         .and_then(|s| s.parse::<f64>().ok())
     {
         Some(p) => p.clamp(0.0, 1.0),
-        None => fc.daily.moon_phase.first().copied().unwrap_or(0.0),
+        // Open-Meteo's daily moon_phase is the phase at *local noon*, and
+        // the moon gets through a thirtieth of its cycle in a day: asking
+        // what the moon looks like at ten at night and being shown noon's
+        // was the last few degrees of error in the terminator.
+        None => {
+            let daily = fc.daily.moon_phase.first().copied().unwrap_or(0.0);
+            let mins = api::iso_minutes(&fc.current.time).unwrap_or(12 * 60 * 60);
+            let local_h =
+                (mins.div_euclid(60)).rem_euclid(24) as f64 + mins.rem_euclid(60) as f64 / 60.0;
+            phase_at(daily, local_h)
+        }
     }
 }
 
-/// The moon's apparent tilt (radians, clockwise on screen): the disc does
-/// not hang with its terminator vertical. The moon culminates around
-/// 12 h + phase·24 h local time and travels an arc inclined
-/// `atan2(sin H, tan lat)` to the horizon (H = hour angle since
-/// culmination); the lit limb faces the sun, so the whole disc — maria
-/// and terminator together — rotates by that angle.
-///
-/// The latitude enters through the tangent, which makes the depiction
-/// hemisphere-aware: a quarter moon leans ~30° in an English evening,
-/// while Sydney sees the very same quarter tilted ~130° — near
-/// upside-down, its waxing crescent lit on the observer's left instead
-/// of the right. In the tropics the moon rides nearly overhead and
-/// grins sideways, swinging between the two as it passes north or south
-/// of the zenith.
-fn moon_tilt(fc: &Forecast, lat: f64) -> f64 {
-    let mins = api::iso_minutes(&fc.current.time).unwrap_or(12 * 60 * 60);
-    let local_h = (mins.div_euclid(60)).rem_euclid(24) as f64 + mins.rem_euclid(60) as f64 / 60.0;
-    moon_tilt_at(local_h, moon_phase_of(fc), lat)
+/// Runs the daily figure (noon's phase) forward to the hour you ask for.
+/// The true rate wanders a few percent over a month; over twelve hours the
+/// error is two thousandths of a phase, well under a pixel of terminator.
+fn phase_at(daily_noon: f64, local_h: f64) -> f64 {
+    (daily_noon + (local_h - 12.0) / (24.0 * 29.530_588)).rem_euclid(1.0)
 }
 
-/// The pure geometry behind `moon_tilt`, testable without a forecast.
-fn moon_tilt_at(local_h: f64, phase: f64, lat: f64) -> f64 {
-    let transit = 12.0 + phase * 24.0;
-    let h = (local_h - transit) * std::f64::consts::TAU / 24.0;
-    h.sin().atan2(lat.to_radians().tan())
+/// How the moon hangs in a city's sky at the forecast's hour: two clockwise
+/// cairo rotations plus the moon's altitude. `tilt` orients the maria
+/// (selenographic north — ecliptic north to 1.5°, so it swings with the
+/// *ecliptic*, not the celestial equator), `sun` orients the terminator (the
+/// lit limb faces the sun), `alt` says whether the moon is above the
+/// horizon at all. Deriving all three from true ecliptic geometry is what
+/// makes the depiction right per city: the usual parallactic shortcut
+/// `atan2(sin H, tan lat)` references the celestial pole, hangs a
+/// November-evening gibbous some thirty degrees off in every city at the
+/// same hour, and shows a moon that is under.
+fn moon_geometry(fc: &Forecast, lat: f64, lon: f64) -> (f64, f64, f64) {
+    let d = j2000_days(&fc.current.time, fc.utc_offset_seconds);
+    moon_geometry_at(d, lat, lon, moon_phase_of(fc))
+}
+
+/// The forecast's local wall clock as J2000 days. `timezone=auto` hands the
+/// times back in the city's own clock, and its UTC offset is the only thing
+/// that turns that into the instant the sky is actually at — drop it and
+/// Sydney's moon hangs as if it were eleven hours elsewhere.
+fn j2000_days(local_time: &str, utc_offset_seconds: i64) -> f64 {
+    let mins = api::iso_minutes(local_time).unwrap_or(12 * 60 * 60) as f64;
+    mins / 1440.0 - utc_offset_seconds as f64 / 86400.0 - 10957.5
+}
+
+/// The pure astronomy behind `moon_geometry`: J2000 days, observer latitude
+/// and longitude in degrees, and the lunar phase (Open-Meteo's 0..1). No
+/// forecast, no GTK — testable.
+fn moon_geometry_at(d: f64, lat: f64, lon: f64, phase: f64) -> (f64, f64, f64) {
+    const D2R: f64 = std::f64::consts::FRAC_PI_2 / 90.0;
+    const EPS: f64 = 23.4393 * D2R; // obliquity of the ecliptic
+    // Sun: geometric mean longitude plus the equation of centre (Meeus,
+    // truncated — a few hundredths of a degree, a tenth of a pixel here).
+    let t = d / 36525.0;
+    let g = (357.52911 + 35999.05029 * t).rem_euclid(360.0) * D2R;
+    let lam_s = (280.46646
+        + 36000.76983 * t
+        + 1.9146 * g.sin()
+        + 0.020 * (2.0 * g).sin())
+        .rem_euclid(360.0)
+        * D2R;
+    // The moon rides the ecliptic at its true elongation from the sun
+    // (its 5° of latitude moves the hang angles by well under a pixel).
+    let lam_m = lam_s + phase * std::f64::consts::TAU;
+    let gmst = (280.46061837 + 360.98564736629 * d).rem_euclid(360.0) * D2R;
+    let lst = gmst + lon * D2R;
+    let phi = lat * D2R;
+
+    // Local horizon (east, north, up) unit vector for a point of the
+    // ecliptic: rotate the ecliptic-frame vector into the equatorial frame
+    // about the equinox axis, then into the horizon frame by the hour angle.
+    let enu = |lam: f64, beta: f64| -> (f64, f64, f64) {
+        let x = beta.cos() * lam.cos();
+        let y = beta.cos() * lam.sin() * EPS.cos() - beta.sin() * EPS.sin();
+        let z = beta.cos() * lam.sin() * EPS.sin() + beta.sin() * EPS.cos();
+        let ra = y.atan2(x);
+        let dec = z.clamp(-1.0, 1.0).asin();
+        let h = lst - ra;
+        (
+            -dec.cos() * h.sin(),
+            dec.sin() * phi.cos() - dec.cos() * h.cos() * phi.sin(),
+            dec.sin() * phi.sin() + dec.cos() * h.cos() * phi.cos(),
+        )
+    };
+    let (mx, my, mz) = enu(lam_m, 0.0); // towards the moon: the screen normal
+    let sun = enu(lam_s, 0.0);
+    // Ecliptic north: latitude +90°, whatever longitude you like.
+    let north = enu(0.0, std::f64::consts::FRAC_PI_2);
+
+    // The screen as the observer sees it when facing the moon: up is the
+    // zenith projected onto the plane across the line of sight, right is
+    // 90° clockwise from up.
+    let az = mx.atan2(my);
+    let (rx, ry) = (az.cos(), -az.sin());
+    let (ux, uy, uz) = if (1.0 - mz * mz) < 1e-12 {
+        (0.0, -1.0, 0.0) // moon at the zenith: no up remains; take south
+    } else {
+        let k = 1.0 / (1.0 - mz * mz).sqrt();
+        (-mx * mz * k, -my * mz * k, (1.0 - mz * mz) * k)
+    };
+    let angle = |v: (f64, f64, f64)| -> f64 {
+        (v.0 * rx + v.1 * ry).atan2(v.0 * ux + v.1 * uy + v.2 * uz)
+    };
+    // cairo's rotate() sends +x to (cos a, sin a); we want +x on the sun's
+    // screen direction (sin θ, −cos θ): a = θ − 90°.
+    (
+        angle(north),
+        angle(sun) - std::f64::consts::FRAC_PI_2,
+        mz.clamp(-1.0, 1.0).asin(),
+    )
 }
 
 fn moon_info(fc: &Forecast) -> MoonInfo {
@@ -3443,7 +3517,6 @@ fn moon_info(fc: &Forecast) -> MoonInfo {
         sub,
         phase,
         illum,
-        waxing: phase < 0.5,
         full_date,
         next_rise,
         next_set,
@@ -3860,14 +3933,8 @@ fn detail_body(
             let moon_style =
                 std::env::var("WEATHER_MOON_STYLE").unwrap_or_else(|_| "raster".into());
             let tex = if moon_style == "raster" { moon_texture() } else { None };
-            let disc = moon_disc_widget(
-                mi.phase,
-                mi.waxing,
-                170,
-                tex.is_some(),
-                tex,
-                moon_tilt(fc, lat),
-            );
+            let (mtilt, msun, _) = moon_geometry(fc, lat, lon);
+            let disc = moon_disc_widget(mi.phase, 170, tex.is_some(), tex, mtilt, msun);
             disc.set_halign(gtk::Align::Center);
             body.append(&disc);
             body.append(&info_row("Illumination", &format!("{}%", mi.illum)));
@@ -4018,44 +4085,118 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
 
 #[cfg(test)]
 mod tests {
-    use super::moon_tilt_at;
+    use super::{j2000_days, moon_geometry_at, phase_at};
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-    const SWANSEA: f64 = 51.62;
-    const SYDNEY: f64 = -33.87;
+    /// Days since the J2000 epoch (2000-01-01 12:00 UTC): civil calendar,
+    /// no chrono needed (Hinnant's days-from-civil).
+    fn j2000(y: i64, mo: u64, d: u64, h: u64, mi: u64) -> f64 {
+        let yy = if mo <= 2 { y - 1 } else { y };
+        let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+        let yoe = (yy - era * 400) as u64;
+        let mp = (mo + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let days = era * 146_097
+            + yoe as i64 * 365
+            + (yoe / 4) as i64
+            - (yoe / 100) as i64
+            + doy as i64
+            - 719_468
+            - 10_957;
+        days as f64 + (h * 3_600 + mi * 60) as f64 / 86_400.0 - 0.5
+    }
 
-    /// The hemisphere test: at the same phase and the same local hour,
-    /// a southern city must not hang its moon like a northern one —
-    /// the parallactic tilt swings past ninety degrees, and at
-    /// culmination the moon rides upright north, upside-down south.
+    /// Wrap to (−π, π].
+    fn wrap(a: f64) -> f64 {
+        (a + PI).rem_euclid(TAU) - PI
+    }
+
+    /// The lit limb faces the sun from every place on Earth: the sun's
+    /// screen angle sits 90° from the direction of selenographic north,
+    /// waxing clockwise and waning counterclockwise — the sun rides the
+    /// ecliptic, and the maria follow it. Observer independence is the
+    /// point: northern and southern hemispheres must agree on this.
     #[test]
-    fn the_moon_hangs_by_the_citys_hemisphere() {
-        // first quarter culminates at 18 h; compare 21 h in both cities
-        let north = moon_tilt_at(21.0, 0.25, SWANSEA);
-        let south = moon_tilt_at(21.0, 0.25, SYDNEY);
-        assert!((0.15..1.0).contains(&north), "Swansea evening lean: {north}");
+    fn the_lit_limb_always_faces_the_sun() {
+        let d = j2000(2026, 11, 28, 21, 0); // tonight, 21:00 Zulu
+        for (lat, lon) in [(51.62, -3.94), (-33.87, 151.21), (35.69, 139.69)] {
+            let (tilt, sun, _) = moon_geometry_at(d, lat, lon, 0.25);
+            let rel = wrap(sun + FRAC_PI_2 - tilt);
+            assert!((rel - FRAC_PI_2).abs() < 0.3, "waxing from {lat}: {rel}");
+            let (tilt, sun, _) = moon_geometry_at(d, lat, lon, 0.75);
+            let rel = wrap(sun + FRAC_PI_2 - tilt);
+            assert!((rel + FRAC_PI_2).abs() < 0.3, "waning from {lat}: {rel}");
+        }
+    }
+
+    /// Tonight's full moon, 23 December 2026, culminates near local
+    /// midnight in both cities. Swansea holds it upright; Sydney hangs the
+    /// very same moon upside-down — same sky, opposite worlds. (A tilt
+    /// referenced to the celestial pole instead of the ecliptic gets this
+    /// wrong for whichever hemisphere it was tuned for.)
+    #[test]
+    fn the_same_moon_hangs_upright_north_and_inverted_south() {
+        let north = moon_geometry_at(j2000(2026, 12, 23, 0, 20), 51.62, -3.94, 0.5);
+        let south = moon_geometry_at(j2000(2026, 12, 23, 14, 0), -33.87, 151.21, 0.5);
+        // both at culmination: the moon had better be up, or "hangs" means
+        // nothing (and the sky must not paint it when it is not)
+        assert!(north.2 > 0.9 && south.2 > 0.4, "moon below the horizon");
         assert!(
-            (1.57..std::f64::consts::PI).contains(&south),
-            "Sydney hangs the same moon past 90 degrees: {south}"
+            wrap(north.0).abs() < 0.35,
+            "Swansea's December full moon is upright: {}",
+            north.0
         );
-        // the culmination extremes: upright in the north, inverted south
-        let upright = moon_tilt_at(18.0, 0.25, SWANSEA);
-        let inverted = moon_tilt_at(18.0, 0.25, SYDNEY);
-        assert!(upright.abs() < 0.01, "Swansea culmination is upright: {upright}");
         assert!(
-            (inverted.abs() - std::f64::consts::PI).abs() < 0.01,
-            "Sydney culmination is upside-down: {inverted}"
+            wrap(south.0).abs() > 2.4,
+            "Sydney's is upside-down: {}",
+            south.0
         );
     }
 
-    /// The tilt must also breathe through the night: the hour angle runs,
-    /// the lean crosses through upright at culmination and back.
+    /// The same geometry says whether the moon is in the sky at all; the
+    /// night-sky field must not paint a moon that is under, which the old
+    /// celestial-pole model had no way to know.
     #[test]
-    fn the_tilt_swings_through_the_night() {
-        let early = moon_tilt_at(15.0, 0.25, SWANSEA);
-        let late = moon_tilt_at(21.0, 0.25, SWANSEA);
-        assert!(
-            early < -0.3 && late > 0.3,
-            "lean must swing across upright: {early} / {late}"
-        );
+    fn the_geometry_knows_when_the_moon_is_under() {
+        // Sydney, 13:00 local: a full moon is by definition down by day
+        let (_, _, alt) = moon_geometry_at(j2000(2026, 12, 23, 2, 0), -33.87, 151.21, 0.5);
+        assert!(alt < 0.0, "the full moon is under at Sydney midday: {alt}");
+        // and it is up in the small hours, when the sky may show it
+        let (_, _, up) = moon_geometry_at(j2000(2026, 12, 23, 15, 0), -33.87, 151.21, 0.5);
+        assert!(up > 0.3, "the same moon is up at midnight: {up}");
+    }
+
+    /// The daily figure is noon's phase; the card is read at night. Running
+    /// it forward is the difference between tonight's moon and tonight's
+    /// moon as it was twelve hours earlier.
+    #[test]
+    fn the_phase_runs_forward_from_noon() {
+        assert!((phase_at(0.650, 12.0) - 0.650).abs() < 1e-12, "noon is the anchor");
+        // 23:30, Open-Meteo's noon figure 0.650: a real lunar theory says
+        // 0.668, and the linear run-forward lands within two thousandths
+        let night = phase_at(0.650, 23.5);
+        assert!((night - 0.668).abs() < 0.004, "late-evening phase: {night}");
+        // and it wraps through the new moon rather than leaving the dial
+        let past_new = phase_at(0.999, 18.0);
+        assert!((0.005..0.012).contains(&past_new), "wrap past new: {past_new}");
+        let before_new = phase_at(0.001, 6.0);
+        assert!(before_new > 0.99, "wrap backwards: {before_new}");
+    }
+
+    /// The wall clock is not the instant. Every hang angle comes through
+    /// here, so the offset is what keeps a southern city's sky eleven hours
+    /// from drifting out from under its own moon.
+    #[test]
+    fn the_forecast_clock_becomes_the_instant_the_sky_is_at() {
+        // GMT in November: the city's clock is the instant
+        let gmt = j2000_days("2026-11-28T23:30", 0);
+        assert!((gmt - j2000(2026, 11, 28, 23, 30)).abs() < 1e-9, "{gmt}");
+        // Sydney on summer time: half past two there is three in the sky
+        let aest = j2000_days("2026-12-23T14:00", 11 * 3600);
+        assert!((aest - j2000(2026, 12, 23, 3, 0)).abs() < 1e-9, "{aest}");
+        // and behind UTC still counts the other way
+        let ny = j2000_days("2026-11-28T19:00", -5 * 3600);
+        assert!((ny - j2000(2026, 11, 29, 0, 0)).abs() < 1e-9, "{ny}");
     }
 }
+
