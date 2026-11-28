@@ -100,13 +100,15 @@ struct Particle {
 }
 
 /// The moon in the night sky: the same NASA texture the moon card uses,
-/// masked to tonight's phase. The disc is static, so the composited result
-/// is cached and only rebuilt when the phase or the size really changed.
+/// masked to tonight's phase and hung at the angle the moon actually
+/// tilts to. The disc is static, so the composited result is cached and
+/// only rebuilt when the phase, the tilt or the size really changed.
 struct SkyMoon {
     tex: gtk::cairo::ImageSurface,
     phase: f64,
-    /// Cached feathered disc: (radius px, phase bucket, surface).
-    disc: RefCell<Option<(i32, i32, gtk::cairo::ImageSurface)>>,
+    tilt: f64,
+    /// Cached feathered disc: (radius px, phase bucket, tilt bucket, surface).
+    disc: RefCell<Option<(i32, i32, i32, gtk::cairo::ImageSurface)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -509,23 +511,27 @@ impl FxState {
             let _ = cr.paint_with_alpha(veil * (0.035 + 0.075 * illum));
         }
         let _ = cr.restore();
-        // The disc, pre-rendered once per size and phase: the moon holds
-        // still, so this blit is all the per-frame cost there is.
+        // The disc, pre-rendered once per size, phase and tilt: the moon
+        // holds still, so this blit is all the per-frame cost there is.
         let surf = self.moon_disc(m, r);
         let half = surf.width() as f64 / 2.0;
         if cr.set_source_surface(&surf, cx - half, cy - half).is_ok() {
-            let _ = cr.paint_with_alpha(veil * (0.5 + 0.42 * illum));
+            // Fully opaque: its own night side keeps any star behind it.
+            let _ = cr.paint_with_alpha(veil);
         }
     }
 
-    /// Composite the moon once: the texture clipped to the disc, the unlit
-    /// side erased (a whisper of earthshine remains) and the rim feathered
-    /// so the sky — not a hard sticker edge — comes through at the border.
+    /// Composite the moon once: the texture clipped to the disc, hung at
+    /// the sky's tilt angle, dimmed by how little of it the sun lights;
+    /// the night side shaded on top (opaque, fading across the terminator)
+    /// and the rim feathered so the sky — not a hard sticker edge — comes
+    /// through at the border.
     fn moon_disc(&self, m: &SkyMoon, r: f64) -> gtk::cairo::ImageSurface {
         let rb = r.round() as i32;
         let pb = (m.phase * 360.0).round() as i32;
-        if let Some((ob, op, surf)) = &*m.disc.borrow() {
-            if *ob == rb && *op == pb {
+        let tb = (m.tilt * 200.0).round() as i32;
+        if let Some((ob, op, ot, surf)) = &*m.disc.borrow() {
+            if *ob == rb && *op == pb && *ot == tb {
                 return surf.clone();
             }
         }
@@ -533,33 +539,32 @@ impl FxState {
         let n = 2 * rb + 2 * pad;
         let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, n, n)
             .expect("image surface for the sky moon");
+        let illum = 0.5 * (1.0 - (TAU * m.phase).cos());
+        let dim = 0.55 + 0.42 * illum; // the lit terrain's share of daylight
         if let Ok(cr) = gtk::cairo::Context::new(&surf) {
             let c = n as f64 / 2.0;
             let r = rb as f64;
-            // the texture, clipped to the disc
+            // the texture, clipped to the disc and rotated as a whole
             let _ = cr.save();
             cr.arc(c, c, r, 0.0, TAU);
             let _ = cr.clip();
             let _ = cr.save();
             cr.translate(c, c);
+            cr.rotate(m.tilt);
             let (tw, th) = (m.tex.width() as f64, m.tex.height() as f64);
             cr.scale((2.0 * r) / tw, (2.0 * r) / th);
             let _ = cr.set_source_surface(&m.tex, -tw / 2.0, -th / 2.0);
-            let _ = cr.paint();
+            let _ = cr.paint_with_alpha(dim);
             let _ = cr.restore();
             let _ = cr.restore();
-            // erase the unlit side: subtract all but a hint of earthshine
+            // the night side: shaded, never cut away — stars stay behind it
             let _ = cr.save();
-            cr.set_operator(gtk::cairo::Operator::DestOut);
             cr.translate(c, c);
+            cr.rotate(m.tilt);
             if m.phase > 0.5 {
                 cr.scale(-1.0, 1.0); // waning: lit side on the left
             }
-            crate::window::lit_path(&cr, r, r * (TAU * m.phase).cos());
-            cr.arc(0.0, 0.0, r, 0.0, TAU);
-            cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.93);
-            let _ = cr.fill();
+            crate::window::shade_night_side(&cr, r, r * (TAU * m.phase).cos());
             let _ = cr.restore();
             // feather the rim: fade the outer fifth of the disc to nothing
             let _ = cr.save();
@@ -572,7 +577,7 @@ impl FxState {
             let _ = cr.restore();
         }
         surf.flush();
-        *m.disc.borrow_mut() = Some((rb, pb, surf.clone()));
+        *m.disc.borrow_mut() = Some((rb, pb, tb, surf.clone()));
         surf
     }
 
@@ -718,7 +723,7 @@ impl WeatherFx {
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
             {
-                this.set_moon(p);
+                this.set_moon(p, 0.0);
             }
         }
 
@@ -799,18 +804,19 @@ impl WeatherFx {
         self.hooks.borrow_mut().push(Rc::new(f));
     }
 
-    /// Tonight's moon for the night sky, as Open-Meteo's lunar phase
-    /// (0/1 = new, 0.25 = first quarter, 0.5 = full, >0.5 = waning). The
+    /// Tonight's moon for the night sky: Open-Meteo's lunar phase (0/1 =
+    /// new, 0.25 = first quarter, 0.5 = full, >0.5 = waning) and the
+    /// apparent tilt of the terminator for this observer at this hour. The
     /// field decides on its own when to show it: clear nights in full, a
     /// faint ghost behind night clouds, and not at all when it is raining,
     /// snowing, thundering, foggy or daylight.
-    pub fn set_moon(&self, phase: f64) {
+    pub fn set_moon(&self, phase: f64, tilt: f64) {
         let phase = phase.rem_euclid(1.0);
         let mut s = self.state.borrow_mut();
         if let Some(m) = &s.moon {
-            // The phase barely moved (the hourly refetch of the same night)
-            // — keep the cached disc, paint nothing new.
-            if (m.phase - phase).abs() < 0.004 {
+            // The same night at the same hour (an hourly refetch of a still
+            // moon) — keep the cached disc, paint nothing new.
+            if (m.phase - phase).abs() < 0.004 && (m.tilt - tilt).abs() < 0.01 {
                 return;
             }
         }
@@ -820,6 +826,7 @@ impl WeatherFx {
         s.moon = Some(SkyMoon {
             tex: soften_moon(tex),
             phase,
+            tilt,
             disc: RefCell::new(None),
         });
         drop(s);
@@ -914,6 +921,7 @@ mod tests {
             s.moon = Some(SkyMoon {
                 tex,
                 phase,
+                tilt: 0.0,
                 disc: RefCell::new(None),
             });
             s
@@ -955,6 +963,49 @@ mod tests {
         // a new moon is not a grey disc: it is nothing at all
         let s = moon(Effect::Stars, true, 0.02);
         assert_eq!(box_lit(&s, 40), 0, "new moons do not show");
+    }
+
+    /// The night side is shaded, not cut away: opaque enough that a star
+    /// behind the moon stays behind the moon, and dark enough to read as
+    /// night — while the sunlit side stays bright.
+    #[test]
+    fn the_night_side_blocks_the_stars() {
+        use gtk::cairo::{Context, Format, ImageSurface};
+        let mut s = state(Effect::Stars);
+        s.night = true;
+        let tex = ImageSurface::create(Format::ARgb32, 8, 8).unwrap();
+        {
+            let c = Context::new(&tex).unwrap();
+            c.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = c.paint();
+        }
+        tex.flush();
+        // first quarter (right side lit), no tilt: predictable samples
+        s.moon = Some(SkyMoon {
+            tex,
+            phase: 0.25,
+            tilt: 0.0,
+            disc: RefCell::new(None),
+        });
+        let mut surf = ImageSurface::create(Format::ARgb32, 400, 300).unwrap();
+        {
+            let cr = Context::new(&surf).unwrap();
+            s.paint(&cr, 400.0, 300.0);
+        }
+        surf.flush();
+        let stride = surf.stride() as usize;
+        let d = surf.data().unwrap();
+        let px = |x: usize, y: usize, c: usize| -> u32 { d[y * stride + x * 4 + c] as u32 };
+        // disc: centre (328, 61), r 22
+        let lit_b = px(339, 61, 2); // sunlit side
+        let night_a = px(317, 61, 3); // night side, alpha
+        let night_b = px(317, 61, 2); // night side, blue
+        assert!(lit_b > 120, "lit terrain stays bright: {lit_b}");
+        assert!(
+            night_a >= 245,
+            "the night side must hide stars behind it: alpha {night_a}"
+        );
+        assert!(night_b < 90, "the night side reads as dark: {night_b}");
     }
 
     /// The sky moon is spot-metered down: the photo's brutal crater contrast

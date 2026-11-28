@@ -1424,7 +1424,7 @@ impl WeatherWindow {
             self.set_bg(sky, intensity);
             // The visible city also owns the night-sky moon; the field hides
             // it itself for rain, snow, thunder, fog and daylight.
-            self.fx.set_moon(moon_phase_of(fc));
+            self.fx.set_moon(moon_phase_of(fc), moon_tilt(fc, page.location.latitude));
         }
 
         let inner = gtk::Box::builder()
@@ -2784,7 +2784,14 @@ impl WeatherWindow {
         // WEATHER_MOON_STYLE=abstract for the flat vector moon; default raster
         let moon_style = std::env::var("WEATHER_MOON_STYLE").unwrap_or_else(|_| "raster".into());
         let tex = if moon_style == "raster" { moon_texture() } else { None };
-        let disc_widget = moon_disc_widget(mi.phase, mi.waxing, 92, tex.is_some(), tex);
+        let disc_widget = moon_disc_widget(
+            mi.phase,
+            mi.waxing,
+            92,
+            tex.is_some(),
+            tex,
+            moon_tilt(fc, page.location.latitude),
+        );
         moon_body.append(&disc_widget);
         let moon_info = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -3180,7 +3187,10 @@ pub(crate) fn moon_texture() -> Option<gtk::cairo::ImageSurface> {
             for y in 0..ph {
                 for x in 0..pw {
                     let i = y * rs + x * ch;
-                    let o = (y * pw + x) * 4;
+                    // The source scan is mirrored east-west (a view from
+                    // "below" the Moon); the sky and the card want the
+                    // northern-hemisphere view — Mare Crisium top right.
+                    let o = (y * pw + (pw - 1 - x)) * 4;
                     buf[o] = src[i + 2]; // B
                     buf[o + 1] = src[i + 1]; // G
                     buf[o + 2] = src[i]; // R
@@ -3199,12 +3209,15 @@ pub(crate) fn moon_texture() -> Option<gtk::cairo::ImageSurface> {
 
 /// The moon disc as a single cairo pass; `raster` paints the NASA texture
 /// (shaded by phase) while the abstract style is a flat white phase shape.
+/// `tilt` rotates the whole disc — maria and terminator together — to the
+/// angle the moon actually hangs at in the local sky.
 fn moon_disc_widget(
     phase: f64,
     waxing: bool,
     size: i32,
     raster: bool,
     tex: Option<gtk::cairo::ImageSurface>,
+    tilt: f64,
 ) -> gtk::Widget {
     let da = gtk::DrawingArea::builder().build();
     da.set_size_request(size, size);
@@ -3219,27 +3232,25 @@ fn moon_disc_widget(
             let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
             let r = (w.min(h) as f64) / 2.0 - 3.0;
             let theta = TAU * phase;
-            // texture clipped to the disc, scaled to the allocation
+            // the whole disc hangs at the sky's angle
             let _ = cr.save();
-            cr.arc(cx, cy, r, 0.0, TAU);
+            cr.translate(cx, cy);
+            cr.rotate(tilt);
+            if !waxing {
+                cr.scale(-1.0, 1.0); // waning: lit side on the left
+            }
+            // texture clipped to the disc
+            let _ = cr.save();
+            cr.arc(0.0, 0.0, r, 0.0, TAU);
             let _ = cr.clip();
             let _ = cr.save();
-            cr.scale(w as f64 / tex_w, h as f64 / tex_h);
-            let _ = cr.set_source_surface(&tex, 0.0, 0.0);
+            cr.scale((2.0 * r) / tex_w, (2.0 * r) / tex_h);
+            let _ = cr.set_source_surface(&tex, -tex_w / 2.0, -tex_h / 2.0);
             let _ = cr.paint();
             let _ = cr.restore();
             let _ = cr.restore();
-            // shade the unlit part: disc minus lit region (even-odd)
-            let _ = cr.save();
-            cr.translate(cx, cy);
-            if !waxing {
-                cr.scale(-1.0, 1.0);
-            }
-            lit_path(cr, r, r * theta.cos());
-            cr.arc(0.0, 0.0, r, 0.0, TAU);
-            cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
-            cr.set_source_rgba(0.03, 0.04, 0.07, 0.90);
-            let _ = cr.fill();
+            // night side shaded on top of the texture, never cut away
+            shade_night_side(cr, r, r * theta.cos());
             let _ = cr.restore();
             // outline ring
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.30);
@@ -3259,6 +3270,7 @@ fn moon_disc_widget(
             let _ = cr.stroke();
             let _ = cr.save();
             cr.translate(cx, cy);
+            cr.rotate(tilt);
             if !waxing {
                 cr.scale(-1.0, 1.0); // waning: lit side on the left
             }
@@ -3269,6 +3281,23 @@ fn moon_disc_widget(
         });
     }
     da.upcast()
+}
+
+/// Paint the moon's night side in the disc-centred coordinate system the
+/// caller has already rotated and mirrored: the disc minus the lit region,
+/// laid down in three passes so the shadow crosses the terminator as a
+/// fade rather than a hard cut — and fully opaque, because the real moon
+/// does not let stars shine through its night side.
+pub(crate) fn shade_night_side(cr: &gtk::cairo::Context, r: f64, e: f64) {
+    const TAU: f64 = std::f64::consts::TAU;
+    let soft = (r * 0.10).max(1.0);
+    cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
+    for (off, a) in [(0.0f64, 0.96f64), (soft, 0.30), (2.0 * soft, 0.14)] {
+        lit_path(cr, r, (e + off).min(r * 0.999));
+        cr.arc(0.0, 0.0, r, 0.0, TAU);
+        cr.set_source_rgba(0.02, 0.03, 0.06, a);
+        let _ = cr.fill();
+    }
 }
 
 /// Everything derived from the lunar data, shared by card and dialog.
@@ -3297,6 +3326,21 @@ fn moon_phase_of(fc: &Forecast) -> f64 {
         Some(p) => p.clamp(0.0, 1.0),
         None => fc.daily.moon_phase.first().copied().unwrap_or(0.0),
     }
+}
+
+/// The moon's apparent tilt (radians, clockwise on screen): the disc does
+/// not hang with its terminator vertical. The moon culminates around
+/// 12 h + phase·24 h local time and travels an arc inclined
+/// `atan2(sin H, tan lat)` to the horizon (H = hour angle since
+/// culmination); the lit limb faces the sun, so the whole disc rotates by
+/// that angle — a quarter moon leans ~30° in an English evening, while in
+/// the tropics the same moon rides nearly overhead and grins sideways.
+fn moon_tilt(fc: &Forecast, lat: f64) -> f64 {
+    let mins = api::iso_minutes(&fc.current.time).unwrap_or(12 * 60 * 60);
+    let local_h = (mins.div_euclid(60)).rem_euclid(24) as f64 + mins.rem_euclid(60) as f64 / 60.0;
+    let transit = 12.0 + moon_phase_of(fc) * 24.0;
+    let h = (local_h - transit) * std::f64::consts::TAU / 24.0;
+    h.sin().atan2(lat.to_radians().tan())
 }
 
 fn moon_info(fc: &Forecast) -> MoonInfo {
@@ -3774,7 +3818,14 @@ fn detail_body(
             let moon_style =
                 std::env::var("WEATHER_MOON_STYLE").unwrap_or_else(|_| "raster".into());
             let tex = if moon_style == "raster" { moon_texture() } else { None };
-            let disc = moon_disc_widget(mi.phase, mi.waxing, 170, tex.is_some(), tex);
+            let disc = moon_disc_widget(
+                mi.phase,
+                mi.waxing,
+                170,
+                tex.is_some(),
+                tex,
+                moon_tilt(fc, lat),
+            );
             disc.set_halign(gtk::Align::Center);
             body.append(&disc);
             body.append(&info_row("Illumination", &format!("{}%", mi.illum)));
