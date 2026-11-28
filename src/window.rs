@@ -2166,6 +2166,22 @@ impl WeatherWindow {
             cr.move_to(6.0, y);
             cr.line_to(w - 6.0, y);
             let _ = cr.stroke();
+            // The story of this card is the gap between the two readings,
+            // so colour it: ice blue when the wind bites the number down,
+            // warm amber when humidity or heat pushes it up.
+            let delta = feels - actual;
+            let (dr, dg, db) = if delta <= -0.5 {
+                (0.40, 0.65, 0.95)
+            } else if delta >= 0.5 {
+                (0.98, 0.66, 0.35)
+            } else {
+                (0.85, 0.88, 0.92)
+            };
+            cr.set_line_width(4.5);
+            cr.set_source_rgba(dr, dg, db, 0.95);
+            cr.move_to(fx(actual), y);
+            cr.line_to(fx(feels), y);
+            let _ = cr.stroke();
             // tick marking the actual temperature
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.9);
             cr.set_line_width(3.0);
@@ -2195,7 +2211,7 @@ impl WeatherWindow {
             let cw = tw + 16.0;
             let chh = 16.0;
             let cx = (fx(feels) - cw / 2.0).clamp(2.0, (w - cw - 2.0).max(2.0));
-            cr.set_source_rgba(0.49, 0.77, 0.96, 1.0);
+            cr.set_source_rgba(dr, dg, db, 1.0);
             rounded_rect(cr, cx, y - chh / 2.0, cw, chh, chh / 2.0);
             let _ = cr.fill();
             cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);

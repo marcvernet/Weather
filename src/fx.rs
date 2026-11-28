@@ -254,8 +254,8 @@ impl FxState {
             Effect::Clouds => 26,
             // precipitation scales with the data: a drizzle should not look
             // like a cloudburst, but it must still be clearly visible
-            Effect::Rain => self.dense(260),
-            Effect::Thunder => self.dense(280),
+            Effect::Rain => self.dense(210),
+            Effect::Thunder => self.dense(230),
             Effect::Snow => self.dense(140),
             Effect::Fog => 7,
             Effect::None => 0,
@@ -296,10 +296,10 @@ impl FxState {
                         y: self.rng.range(-1.0, 1.0),
                         vx: -0.050 - near * 0.030,
                         vy: (0.85 + near * 0.35 + self.rng.range(-0.05, 0.05)) * weight,
-                        size: 0.018 + near * 0.032, // streak length, height frac
-                        alpha: (0.14 + near * 0.28) * weight,
+                        size: 0.016 + near * 0.028, // streak length, height frac
+                        alpha: (0.10 + near * 0.24) * weight,
                         phase: 0.0,
-                        drift: 0.8 + near * 1.5, // stroke width, px
+                        drift: 0.7 + near * 1.4, // stroke width, px
                     }
                 }
                 Effect::Snow => {
