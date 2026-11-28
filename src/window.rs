@@ -3362,13 +3362,25 @@ fn moon_phase_of(fc: &Forecast) -> f64 {
 /// not hang with its terminator vertical. The moon culminates around
 /// 12 h + phase·24 h local time and travels an arc inclined
 /// `atan2(sin H, tan lat)` to the horizon (H = hour angle since
-/// culmination); the lit limb faces the sun, so the whole disc rotates by
-/// that angle — a quarter moon leans ~30° in an English evening, while in
-/// the tropics the same moon rides nearly overhead and grins sideways.
+/// culmination); the lit limb faces the sun, so the whole disc — maria
+/// and terminator together — rotates by that angle.
+///
+/// The latitude enters through the tangent, which makes the depiction
+/// hemisphere-aware: a quarter moon leans ~30° in an English evening,
+/// while Sydney sees the very same quarter tilted ~130° — near
+/// upside-down, its waxing crescent lit on the observer's left instead
+/// of the right. In the tropics the moon rides nearly overhead and
+/// grins sideways, swinging between the two as it passes north or south
+/// of the zenith.
 fn moon_tilt(fc: &Forecast, lat: f64) -> f64 {
     let mins = api::iso_minutes(&fc.current.time).unwrap_or(12 * 60 * 60);
     let local_h = (mins.div_euclid(60)).rem_euclid(24) as f64 + mins.rem_euclid(60) as f64 / 60.0;
-    let transit = 12.0 + moon_phase_of(fc) * 24.0;
+    moon_tilt_at(local_h, moon_phase_of(fc), lat)
+}
+
+/// The pure geometry behind `moon_tilt`, testable without a forecast.
+fn moon_tilt_at(local_h: f64, phase: f64, lat: f64) -> f64 {
+    let transit = 12.0 + phase * 24.0;
     let h = (local_h - transit) * std::f64::consts::TAU / 24.0;
     h.sin().atan2(lat.to_radians().tan())
 }
@@ -4002,4 +4014,48 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
         3.0 * std::f64::consts::FRAC_PI_2,
     );
     cr.close_path();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moon_tilt_at;
+
+    const SWANSEA: f64 = 51.62;
+    const SYDNEY: f64 = -33.87;
+
+    /// The hemisphere test: at the same phase and the same local hour,
+    /// a southern city must not hang its moon like a northern one —
+    /// the parallactic tilt swings past ninety degrees, and at
+    /// culmination the moon rides upright north, upside-down south.
+    #[test]
+    fn the_moon_hangs_by_the_citys_hemisphere() {
+        // first quarter culminates at 18 h; compare 21 h in both cities
+        let north = moon_tilt_at(21.0, 0.25, SWANSEA);
+        let south = moon_tilt_at(21.0, 0.25, SYDNEY);
+        assert!((0.15..1.0).contains(&north), "Swansea evening lean: {north}");
+        assert!(
+            (1.57..std::f64::consts::PI).contains(&south),
+            "Sydney hangs the same moon past 90 degrees: {south}"
+        );
+        // the culmination extremes: upright in the north, inverted south
+        let upright = moon_tilt_at(18.0, 0.25, SWANSEA);
+        let inverted = moon_tilt_at(18.0, 0.25, SYDNEY);
+        assert!(upright.abs() < 0.01, "Swansea culmination is upright: {upright}");
+        assert!(
+            (inverted.abs() - std::f64::consts::PI).abs() < 0.01,
+            "Sydney culmination is upside-down: {inverted}"
+        );
+    }
+
+    /// The tilt must also breathe through the night: the hour angle runs,
+    /// the lean crosses through upright at culmination and back.
+    #[test]
+    fn the_tilt_swings_through_the_night() {
+        let early = moon_tilt_at(15.0, 0.25, SWANSEA);
+        let late = moon_tilt_at(21.0, 0.25, SWANSEA);
+        assert!(
+            early < -0.3 && late > 0.3,
+            "lean must swing across upright: {early} / {late}"
+        );
+    }
 }
