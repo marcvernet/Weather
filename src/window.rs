@@ -3253,11 +3253,7 @@ fn moon_disc_widget(
             // showing through the shadow like the reference moon
             shade_night_side(cr, r, r * theta.cos(), (0.05, 0.08, 0.16), 0.62);
             let _ = cr.restore();
-            // outline ring
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.30);
-            cr.set_line_width(1.2);
-            cr.arc(cx, cy, r, 0.0, TAU);
-            let _ = cr.stroke();
+            // no outline ring: an opaque textured disc draws its own edge
         });
     } else {
         da.set_draw_func(move |_a, cr, w, h| {
