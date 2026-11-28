@@ -91,9 +91,10 @@ window.weather-window > * {
 /* Dark tinted glass: on the lightest gradients (fog, snow by day) a white
    wash would leave the white text at ~1.6:1, so the tiles go the other way. */
 .weather-card {
-  background: rgba(9, 15, 23, 0.34);
+  background: rgba(9, 15, 23, 0.4);
   border-radius: 16px;
   border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
   padding: 14px 16px;
   /* lets the FlowBox reflow 2 -> 3 -> 4 columns as the window widens */
   min-width: 168px;

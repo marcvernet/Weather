@@ -448,6 +448,13 @@ impl FxState {
 pub struct WeatherFx {
     pub area: gtk::DrawingArea,
     state: Rc<RefCell<FxState>>,
+    /// Bumped whenever the painted field changes (a frame advanced, the sky
+    /// switched), so the frosted-glass mini frame knows when to re-render.
+    serial: Rc<std::cell::Cell<u32>>,
+    mini: Rc<RefCell<Option<(gtk::cairo::ImageSurface, u32, i32, i32)>>>,
+    /// Run after each repainted frame (frosted cards use this to keep their
+    /// backdrop slice fresh while the field moves underneath them).
+    hooks: Rc<RefCell<Vec<Rc<dyn Fn()>>>>,
 }
 
 impl WeatherFx {
@@ -489,6 +496,10 @@ impl WeatherFx {
         // hidden window costs nothing. dt is clamped so returning from the
         // background never teleports particles.
         let (st2, area2) = (state.clone(), area.clone());
+        let ser2 = Rc::new(std::cell::Cell::new(0u32));
+        let serial = ser2.clone();
+        let hooks = Rc::new(RefCell::new(Vec::<Rc<dyn Fn()>>::new()));
+        let hooks2 = hooks.clone();
         glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
             let mut s = st2.borrow_mut();
             if s.effect == Effect::None || !area2.is_mapped() {
@@ -500,6 +511,7 @@ impl WeatherFx {
                 if !s.seeded {
                     s.seed();
                     area2.queue_draw();
+                    ser2.set(ser2.get().wrapping_add(1));
                 }
                 s.last = Instant::now();
                 return glib::ControlFlow::Continue;
@@ -515,11 +527,22 @@ impl WeatherFx {
                 s.seed();
             }
             s.advance(dt);
+            ser2.set(ser2.get().wrapping_add(1));
             area2.queue_draw();
+            drop(s);
+            for h in hooks2.borrow().iter() {
+                h();
+            }
             glib::ControlFlow::Continue
         });
 
-        let this = Self { area, state };
+        let this = Self {
+            area,
+            state,
+            serial,
+            mini: Rc::new(RefCell::new(None)),
+            hooks,
+        };
 
         // Debug hook: report what the field actually contains and paints, so
         // the animation layer can be verified without a screenshot.
@@ -596,7 +619,53 @@ impl WeatherFx {
             s.bolt.clear();
             s.next_flash = s.t + s.rng.range(3.0, 8.0);
             self.area.queue_draw();
+            self.serial.set(self.serial.get().wrapping_add(1));
         }
+    }
+
+    /// Run `f` after each animation frame that actually repainted.
+    pub fn add_frame_hook(&self, f: impl Fn() + 'static) {
+        self.hooks.borrow_mut().push(Rc::new(f));
+    }
+
+    /// A heavily downscaled copy of the current frame — the diffused
+    /// backdrop that frosted-glass cards paint behind their content. Cached
+    /// per (serial, window size); `None` when no effect is painted, so
+    /// callers can cheaply skip the whole frost path on clear nights.
+    pub fn mini(&self) -> Option<gtk::cairo::ImageSurface> {
+        use gtk::cairo::{Context, Format, ImageSurface};
+        let (aw, ah) = (self.area.width(), self.area.height());
+        if aw < 60 || ah < 60 {
+            return None;
+        }
+        let serial = self.serial.get();
+        {
+            let cache = self.mini.borrow();
+            if let Some((surf, s, w, h)) = cache.as_ref() {
+                if *s == serial && *w == aw && *h == ah {
+                    return Some(surf.clone());
+                }
+            }
+        }
+        let st = self.state.borrow();
+        if st.effect == Effect::None || st.particles.is_empty() {
+            return None;
+        }
+        // One pixel per ~6 screen pixels: upscaled with a blur on top, every
+        // rain streak becomes a soft cloud of light — a frosted pane.
+        let mw = (aw / 6).clamp(12, 300);
+        let mh = (ah / 6).clamp(12, 300);
+        let surf = ImageSurface::create(Format::ARgb32, mw, mh).ok()?;
+        {
+            let cr = Context::new(&surf).ok()?;
+            let k = mw as f64 / aw as f64;
+            let _ = cr.scale(k, k);
+            st.paint(&cr, aw as f64, ah as f64);
+        }
+        surf.flush();
+        drop(st);
+        *self.mini.borrow_mut() = Some((surf.clone(), serial, aw, ah));
+        Some(surf)
     }
 }
 

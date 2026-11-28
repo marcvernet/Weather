@@ -14,6 +14,10 @@ range bars, and a grid of glassy detail cards.
 - **A living sky** — animated rain, snow, drifting clouds, fog, star fields
   and the odd thunderstorm over the whole window, seeded from the actual
   forecast data and honouring the desktop's *Reduce motion* setting.
+- **Frosted glass cards** — the tiles don't just float over the weather,
+  they diffuse it: each card paints a blurred, low-resolution slice of the
+  falling rain or drifting snow behind its own tinted glass, so the sky is
+  felt rather than read and the text stays sharp.
 - **Hourly forecast** — 24-hour scrollable strip with icon, precipitation
   chance and temperature; the current hour is highlighted.
 - **10-day forecast** — day rows with hand-drawn weather icons and

@@ -18,6 +18,141 @@ thread_local! {
     static OPEN_DETAIL: RefCell<Option<adw::Dialog>> = const { RefCell::new(None) };
 }
 
+// The animated weather field, so cards can frost themselves over it without
+// every card-building helper having to thread the widget through by hand.
+thread_local! {
+    static FROST_FX: RefCell<Option<crate::fx::WeatherFx>> = const { RefCell::new(None) };
+    static FROST_CARDS: RefCell<Vec<glib::WeakRef<gtk::Widget>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn set_frost_source(fx: &crate::fx::WeatherFx) {
+    FROST_FX.with(|f| *f.borrow_mut() = Some(fx.clone()));
+    // GTK caches render nodes, so a card's frost would freeze the moment the
+    // field starts moving — the field's frame timer re-queues the cards a
+    // few times a second to keep the diffused backdrop alive.
+    let tick = Rc::new(Cell::new(0u32));
+    fx.add_frame_hook(move || {
+        let n = tick.get().wrapping_add(1);
+        tick.set(n);
+        if n % 4 != 0 {
+            return;
+        }
+        FROST_CARDS.with(|c| {
+            c.borrow_mut().retain(|w| match w.upgrade() {
+                Some(w) => {
+                    w.queue_draw();
+                    true
+                }
+                None => false,
+            });
+        });
+    });
+}
+
+/// Paint this card's slice of the diffused weather field, clipped to its
+/// rounded corners, before the widget's own background is drawn. GTK ships
+/// no backdrop-blur widget API, so the blur is built from the field we
+/// render ourselves: a ~40×25 px copy of the frame, stretched over the card
+/// and gaussian-blurred by the GL renderer. With no effect on screen (clear
+/// skies) nothing is painted and the card stays plain glass.
+fn frost_paint(w: &gtk::Widget, snap: &gtk::Snapshot) {
+    let Some(fx) = FROST_FX.with(|f| f.borrow().clone()) else { return };
+    let Some(win) = w.root().and_then(|r| r.downcast::<gtk::Window>().ok()) else {
+        return;
+    };
+    let Some(b) = w.compute_bounds(&win) else { return };
+    let (ww, wh) = (win.width().max(1) as f64, win.height().max(1) as f64);
+    let Some(mut mini) = fx.mini() else { return };
+    let (mw, mh) = (mini.width().max(1), mini.height().max(1));
+    // The card's window-space rect, in mini pixels.
+    let sx = (b.x() as f64 / ww * mw as f64).round().clamp(0.0, (mw - 1) as f64) as i32;
+    let sy = (b.y() as f64 / wh * mh as f64).round().clamp(0.0, (mh - 1) as f64) as i32;
+    let sw = (b.width() as f64 / ww * mw as f64).round().max(1.0) as i32;
+    let sh = (b.height() as f64 / wh * mh as f64).round().max(1.0) as i32;
+    let (sw, sh) = (sw.min(mw - sx).max(1), sh.min(mh - sy).max(1));
+    let stride = mini.stride() as usize;
+    let Ok(data) = mini.data() else { return };
+    let rowb = sw as usize * 4;
+    let mut buf = vec![0u8; rowb * sh as usize];
+    for row in 0..sh as usize {
+        let o = (sy as usize + row) * stride + sx as usize * 4;
+        buf[row * rowb..][..rowb].copy_from_slice(&data[o..o + rowb]);
+    }
+    let tex = gtk::gdk::MemoryTexture::new(
+        sw,
+        sh,
+        gtk::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        &glib::Bytes::from_owned(buf),
+        rowb,
+    );
+    let rect = gtk::graphene::Rect::new(0.0, 0.0, b.width().max(1.0), b.height().max(1.0));
+    snap.save();
+    snap.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(rect, 16.0));
+    snap.push_blur(12.0);
+    snap.append_texture(&tex, &rect);
+    snap.pop();
+    snap.pop();
+    snap.restore();
+}
+
+/// A Box whose background carries the frosted slice of the weather field.
+/// Snapshot is a class vfunc in GTK 4, not a connectable signal, so the
+/// cards use a subclass and paint the frost ahead of the CSS background.
+mod glass {
+    use adw::prelude::*;
+    use gtk::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct GlassBox;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GlassBox {
+        const NAME: &'static str = "WeatherGlassBox";
+        type Type = super::GlassBox;
+        type ParentType = gtk::Box;
+
+        fn class_init(klass: &mut Self::Class) {
+            // Style exactly like a plain box; the frost adds no new CSS hooks.
+            klass.set_css_name("box");
+        }
+    }
+
+    impl ObjectImpl for GlassBox {}
+
+    impl WidgetImpl for GlassBox {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let w = self.obj();
+            crate::window::frost_paint(w.upcast_ref(), snapshot);
+            self.parent_snapshot(snapshot);
+        }
+    }
+
+    impl BoxImpl for GlassBox {}
+}
+
+glib::wrapper! {
+    pub struct GlassBox(ObjectSubclass<glass::GlassBox>) @extends gtk::Box, gtk::Widget;
+}
+
+/// A vertical glass card — same CSS contract as `weather-card`, plus frost.
+fn glass_box(css: &[&str], spacing: i32) -> gtk::Box {
+    let w: GlassBox = glib::Object::new();
+    let b = w.upcast::<gtk::Box>();
+    b.set_orientation(gtk::Orientation::Vertical);
+    b.set_spacing(spacing);
+    b.set_css_classes(css);
+    let card_w = b.upcast_ref::<gtk::Widget>().downgrade();
+    FROST_CARDS.with(|c| {
+        let mut v = c.borrow_mut();
+        if v.len() > 64 {
+            // pages rebuild on every refresh; drop the dead tiles
+            v.retain(|w| w.upgrade().is_some());
+        }
+        v.push(card_w);
+    });
+    b
+}
+
 // ---------------------------------------------------------------------------
 // Per-location page
 // ---------------------------------------------------------------------------
@@ -399,6 +534,7 @@ impl WeatherWindow {
         // Animated particles sit above the gradient but below the UI; they
         // are click-through (pass_events) so they never block the widgets.
         let fx = crate::fx::WeatherFx::new();
+        set_frost_source(&fx);
         outer.add_overlay(&fx.area);
         outer.add_overlay(&toolbar);
         window.set_content(Some(&outer));
@@ -1585,30 +1721,23 @@ impl WeatherWindow {
         );
         rebuild();
         hourly_scroll.set_child(Some(&hourly_box));
-        let hourly_card = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .css_classes(["weather-card"])
-            .hexpand(true)
-            .margin_start(10)
-            .margin_end(10)
-            .margin_top(6)
-            .margin_bottom(6)
-            .build();
+        let hourly_card = glass_box(&["weather-card"], 0);
+        hourly_card.set_hexpand(true);
+        hourly_card.set_margin_start(10);
+        hourly_card.set_margin_end(10);
+        hourly_card.set_margin_top(6);
+        hourly_card.set_margin_bottom(6);
         hourly_card.append(&hourly_scroll);
         hourly_card.append(&precip_note);
         inner.append(&hourly_card);
 
         // ----- 10-day forecast -----
         inner.append(&self.section_label("10-Day Forecast"));
-        let daily_card = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .css_classes(["weather-card"])
-            .margin_start(10)
-            .margin_end(10)
-            .margin_top(6)
-            .margin_bottom(6)
-            .spacing(2)
-            .build();
+        let daily_card = glass_box(&["weather-card"], 2);
+        daily_card.set_margin_start(10);
+        daily_card.set_margin_end(10);
+        daily_card.set_margin_top(6);
+        daily_card.set_margin_bottom(6);
         let week_min =
             fc.daily.temperature_2m_min.iter().cloned().fold(f64::INFINITY, f64::min);
         let week_max =
@@ -3697,11 +3826,7 @@ fn card(title: &str, value: &str, secondary: &str) -> gtk::Box {
 }
 
 fn card_widget(title: &str, content: &impl IsA<gtk::Widget>) -> gtk::Box {
-    let box_ = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
-        .css_classes(["weather-card"])
-        .build();
+    let box_ = glass_box(&["weather-card"], 6);
     box_.append(
         &gtk::Label::builder()
             .label(title)
