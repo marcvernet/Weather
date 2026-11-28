@@ -713,7 +713,7 @@ impl WeatherWindow {
                 .application_name("Weather")
                 .application_icon("com.github.marcvernet.Weather")
                 .version(env!("CARGO_PKG_VERSION"))
-                .comments("Beautiful weather forecasts, in the style of Apple Weather.\n\nForecast & air-quality data by Open-Meteo.com. Location by ipwho.is.")
+                .comments("Beautiful weather forecasts, in the style of Apple Weather.\n\nForecast & air-quality data by Open-Meteo.com. Location by ipwho.is. Coastlines from Natural Earth. Moon texture courtesy of NASA.")
                 .developer_name("Marc Vernet")
                 .developers(["Marc Vernet"])
                 .copyright("Copyright © 2026 Marc Vernet")
@@ -1422,6 +1422,9 @@ impl WeatherWindow {
         // to paint its weather behind the city you were actually looking at.
         if self.current_id().as_deref() == Some(page.location.id.as_str()) {
             self.set_bg(sky, intensity);
+            // The visible city also owns the night-sky moon; the field hides
+            // it itself for rain, snow, thunder, fog and daylight.
+            self.fx.set_moon(moon_phase_of(fc));
         }
 
         let inner = gtk::Box::builder()
@@ -2906,7 +2909,7 @@ impl WeatherWindow {
 /// elliptical terminator through (e, 0). Drawn as a parametric polyline
 /// because cairo re-transforms the stored path by the CTM active at fill
 /// time, which would silently undo a nested scale(k, 1).
-fn lit_path(cr: &gtk::cairo::Context, r: f64, e: f64) {
+pub(crate) fn lit_path(cr: &gtk::cairo::Context, r: f64, e: f64) {
     const HP: f64 = std::f64::consts::FRAC_PI_2;
     cr.new_path();
     cr.arc(0.0, 0.0, r, -HP, HP); // right (lit) half
@@ -3162,7 +3165,7 @@ fn sun_arc_widget(t_frac: f64, height: i32) -> gtk::DrawingArea {
 
 /// Photo texture of the moon as a cairo image surface (built once per call;
 /// cheap at 260²).
-fn moon_texture() -> Option<gtk::cairo::ImageSurface> {
+pub(crate) fn moon_texture() -> Option<gtk::cairo::ImageSurface> {
     gdk_pixbuf::Pixbuf::from_resource("/com/github/marcvernet/Weather/moon/moon.jpg")
         .ok()
         .and_then(|pix| {
@@ -3283,6 +3286,19 @@ struct MoonInfo {
     next_set: Option<(String, i64)>,
 }
 
+/// Tonight's lunar phase, shared by the moon card and the night-sky moon.
+/// Honours `WEATHER_TEST_MOON_PHASE=<0..1>` for previews (0/1 = new,
+/// 0.25 = first quarter, 0.5 = full, >0.5 = waning).
+fn moon_phase_of(fc: &Forecast) -> f64 {
+    match std::env::var("WEATHER_TEST_MOON_PHASE")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        Some(p) => p.clamp(0.0, 1.0),
+        None => fc.daily.moon_phase.first().copied().unwrap_or(0.0),
+    }
+}
+
 fn moon_info(fc: &Forecast) -> MoonInfo {
     let now_m = api::iso_minutes(&fc.current.time).unwrap_or(0);
     let next_after = |list: &[Option<String>]| -> Option<(String, i64)> {
@@ -3321,13 +3337,7 @@ fn moon_info(fc: &Forecast) -> MoonInfo {
         .unwrap_or_default();
     // WEATHER_TEST_MOON_PHASE=<0..1> overrides the phase for previews
     // (0/1 = new, 0.25 = first quarter, 0.5 = full, >0.5 = waning).
-    let phase = match std::env::var("WEATHER_TEST_MOON_PHASE")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-    {
-        Some(p) => p.clamp(0.0, 1.0),
-        None => fc.daily.moon_phase.first().copied().unwrap_or(0.0),
-    };
+    let phase = moon_phase_of(fc);
     let illum = (0.5 * (1.0 - (std::f64::consts::TAU * phase).cos()) * 100.0).round() as i64;
     // next full moon: the daily phase entry closest to 0.5
     let full_date = fc

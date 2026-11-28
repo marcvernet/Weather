@@ -13,7 +13,10 @@ range bars, and a grid of glassy detail cards.
   rain, snow, thunder, fog), cross-faded when the condition changes.
 - **A living sky** — animated rain, snow, drifting clouds, fog, star fields
   and the odd thunderstorm over the whole window, seeded from the actual
-  forecast data and honouring the desktop's *Reduce motion* setting.
+  forecast data and honouring the desktop's *Reduce motion* setting. On
+  clear nights a phase-accurate moon — a real NASA texture masked to
+  tonight's lunar phase — hangs in the sky and glows through the frosted
+  cards; rain, snow and thunder put it away.
 - **Frosted glass cards** — the tiles don't just float over the weather,
   they diffuse it: each card paints a blurred, low-resolution slice of the
   falling rain or drifting snow behind its own tinted glass, so the sky is
@@ -48,7 +51,8 @@ its air-quality API, and city search from its geocoding API — all free, with
 no API key, account or advertising. The initial "where am I" lookup uses
 [ipwho.is](https://ipwho.is). The radar's coastlines are a pre-simplified
 extract of [Natural Earth](https://www.naturalearthdata.com) public-domain
-land polygons, bundled in the binary. The app says so too: a quiet
+land polygons, bundled in the binary. The moon is a public-domain NASA
+lunar texture, also bundled. The app says so too: a quiet
 *Weather data by Open-Meteo.com* footer sits at the bottom of every page and
 links to the provider, and the About window names both sources.
 

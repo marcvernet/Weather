@@ -99,6 +99,16 @@ struct Particle {
     drift: f64, // sway frequency
 }
 
+/// The moon in the night sky: the same NASA texture the moon card uses,
+/// masked to tonight's phase. The disc is static, so the composited result
+/// is cached and only rebuilt when the phase or the size really changed.
+struct SkyMoon {
+    tex: gtk::cairo::ImageSurface,
+    phase: f64,
+    /// Cached feathered disc: (radius px, phase bucket, surface).
+    disc: RefCell<Option<(i32, i32, gtk::cairo::ImageSurface)>>,
+}
+
 #[derive(Clone, Copy)]
 struct BoltSeg {
     x1: f64,
@@ -130,6 +140,11 @@ struct FxState {
     intensity: f64,
     /// Honour the desktop's "Reduce motion" setting.
     animated: bool,
+    /// Tonight's moon, `None` until the forecast hands us a phase.
+    moon: Option<SkyMoon>,
+    /// True while the theme is a night sky. Clouds share their field with
+    /// the daytime overcast; the moon must know the difference.
+    night: bool,
 }
 
 /// Milliseconds between repaints, per effect. Every repaint costs a
@@ -349,6 +364,9 @@ impl FxState {
     }
 
     fn paint(&self, cr: &gtk::cairo::Context, w: f64, h: f64) {
+        if let Some(m) = &self.moon {
+            self.paint_moon(cr, w, h, m);
+        }
         if matches!(self.effect, Effect::Rain | Effect::Thunder) {
             // droplets read as water with rounded ends rather than blunt ones
             cr.set_line_cap(gtk::cairo::LineCap::Round);
@@ -422,6 +440,99 @@ impl FxState {
         }
     }
 
+    /// Tonight's moon, parked in the upper-right sky: a moonlight bloom,
+    /// then the phase-masked disc. It hides itself when the sky is wrong —
+    /// rain, snow, thunder and fog put it away, daylight and a new moon
+    /// leave nothing at all, and night clouds only let a ghost through.
+    fn paint_moon(&self, cr: &gtk::cairo::Context, w: f64, h: f64, m: &SkyMoon) {
+        let veil = match self.effect {
+            Effect::Stars => 1.0,
+            Effect::Clouds if self.night => 0.38,
+            _ => return,
+        };
+        let illum = 0.5 * (1.0 - (TAU * m.phase).cos()); // 0 new … 1 full
+        if illum < 0.05 {
+            return; // a new moon is not a grey disc: it is nothing
+        }
+        let r = (w * 0.055).clamp(22.0, 46.0);
+        let (cx, cy) = (w * 0.82, h * 0.13 + r);
+        // Moonlight bleeding into the sky — the cloud puff sprite, round.
+        let n = self.puff.width() as f64;
+        let k = (r * 7.4) / n;
+        let _ = cr.save();
+        cr.translate(cx, cy);
+        cr.scale(k, k);
+        if cr.set_source_surface(&self.puff, -n / 2.0, -n / 2.0).is_ok() {
+            let _ = cr.paint_with_alpha(veil * (0.035 + 0.075 * illum));
+        }
+        let _ = cr.restore();
+        // The disc, pre-rendered once per size and phase: the moon holds
+        // still, so this blit is all the per-frame cost there is.
+        let surf = self.moon_disc(m, r);
+        let half = surf.width() as f64 / 2.0;
+        if cr.set_source_surface(&surf, cx - half, cy - half).is_ok() {
+            let _ = cr.paint_with_alpha(veil * (0.5 + 0.42 * illum));
+        }
+    }
+
+    /// Composite the moon once: the texture clipped to the disc, the unlit
+    /// side erased (a whisper of earthshine remains) and the rim feathered
+    /// so the sky — not a hard sticker edge — comes through at the border.
+    fn moon_disc(&self, m: &SkyMoon, r: f64) -> gtk::cairo::ImageSurface {
+        let rb = r.round() as i32;
+        let pb = (m.phase * 360.0).round() as i32;
+        if let Some((ob, op, surf)) = &*m.disc.borrow() {
+            if *ob == rb && *op == pb {
+                return surf.clone();
+            }
+        }
+        let pad = 3i32;
+        let n = 2 * rb + 2 * pad;
+        let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, n, n)
+            .expect("image surface for the sky moon");
+        if let Ok(cr) = gtk::cairo::Context::new(&surf) {
+            let c = n as f64 / 2.0;
+            let r = rb as f64;
+            // the texture, clipped to the disc
+            let _ = cr.save();
+            cr.arc(c, c, r, 0.0, TAU);
+            let _ = cr.clip();
+            let _ = cr.save();
+            cr.translate(c, c);
+            let (tw, th) = (m.tex.width() as f64, m.tex.height() as f64);
+            cr.scale((2.0 * r) / tw, (2.0 * r) / th);
+            let _ = cr.set_source_surface(&m.tex, -tw / 2.0, -th / 2.0);
+            let _ = cr.paint();
+            let _ = cr.restore();
+            let _ = cr.restore();
+            // erase the unlit side: subtract all but a hint of earthshine
+            let _ = cr.save();
+            cr.set_operator(gtk::cairo::Operator::DestOut);
+            cr.translate(c, c);
+            if m.phase > 0.5 {
+                cr.scale(-1.0, 1.0); // waning: lit side on the left
+            }
+            crate::window::lit_path(&cr, r, r * (TAU * m.phase).cos());
+            cr.arc(0.0, 0.0, r, 0.0, TAU);
+            cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.93);
+            let _ = cr.fill();
+            let _ = cr.restore();
+            // feather the rim: fade the outer fifth of the disc to nothing
+            let _ = cr.save();
+            cr.set_operator(gtk::cairo::Operator::DestOut);
+            let g = gtk::cairo::RadialGradient::new(c, c, r * 0.80, c, c, r);
+            let _ = g.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0);
+            let _ = g.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 1.0);
+            let _ = cr.set_source(g);
+            let _ = cr.paint();
+            let _ = cr.restore();
+        }
+        surf.flush();
+        *m.disc.borrow_mut() = Some((rb, pb, surf.clone()));
+        surf
+    }
+
     /// A wispy stretched cloud puff: radial gradient, flattened vertically.
     fn paint_blob(&self, cr: &gtk::cairo::Context, cx: f64, cy: f64, r: f64, alpha: f64) {
         let _ = cr.save();
@@ -474,6 +585,8 @@ impl WeatherFx {
             puff: make_puff(),
             intensity: 1.0,
             animated: FxState::animations_enabled(),
+            moon: None,
+            night: false,
         }));
 
         let area = gtk::DrawingArea::builder()
@@ -555,6 +668,17 @@ impl WeatherFx {
             }
         }
 
+        // Preview hook: let `WEATHER_TEST_FX=stars WEATHER_TEST_MOON_PHASE=0.5`
+        // light the sky moon with no forecast in hand, for offline previews.
+        if this.state.borrow().forced == Some(Effect::Stars) {
+            if let Some(p) = std::env::var("WEATHER_TEST_MOON_PHASE")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+            {
+                this.set_moon(p);
+            }
+        }
+
         this
     }
 
@@ -608,6 +732,10 @@ impl WeatherFx {
         let intensity = intensity.clamp(0.0, 1.0);
         let mut s = self.state.borrow_mut();
         s.animated = FxState::animations_enabled();
+        s.night = matches!(
+            theme,
+            Theme::ClearNight | Theme::CloudyNight | Theme::RainNight | Theme::SnowNight
+        );
         // re-seeding shuffles the field, so only do it when the rain really
         // changed character rather than by a whisker
         let reshuffle = (intensity - s.intensity).abs() >= 0.15;
@@ -626,6 +754,34 @@ impl WeatherFx {
     /// Run `f` after each animation frame that actually repainted.
     pub fn add_frame_hook(&self, f: impl Fn() + 'static) {
         self.hooks.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Tonight's moon for the night sky, as Open-Meteo's lunar phase
+    /// (0/1 = new, 0.25 = first quarter, 0.5 = full, >0.5 = waning). The
+    /// field decides on its own when to show it: clear nights in full, a
+    /// faint ghost behind night clouds, and not at all when it is raining,
+    /// snowing, thundering, foggy or daylight.
+    pub fn set_moon(&self, phase: f64) {
+        let phase = phase.rem_euclid(1.0);
+        let mut s = self.state.borrow_mut();
+        if let Some(m) = &s.moon {
+            // The phase barely moved (the hourly refetch of the same night)
+            // — keep the cached disc, paint nothing new.
+            if (m.phase - phase).abs() < 0.004 {
+                return;
+            }
+        }
+        let Some(tex) = crate::window::moon_texture() else {
+            return;
+        };
+        s.moon = Some(SkyMoon {
+            tex,
+            phase,
+            disc: RefCell::new(None),
+        });
+        drop(s);
+        self.area.queue_draw();
+        self.serial.set(self.serial.get().wrapping_add(1));
     }
 
     /// A heavily downscaled copy of the current frame — the diffused
@@ -692,7 +848,70 @@ mod tests {
             puff: make_puff(),
             intensity: 1.0,
             animated: true,
+            moon: None,
+            night: false,
         }
+    }
+
+    /// The night-sky moon: visible on clear nights, a ghost behind night
+    /// clouds, and gone for daytime clouds, storms and new moons.
+    #[test]
+    fn the_moon_only_wears_the_night_sky() {
+        use gtk::cairo::{Context, Format, ImageSurface};
+        fn moon(effect: Effect, night: bool, phase: f64) -> FxState {
+            let mut s = state(effect);
+            s.night = night;
+            let tex = ImageSurface::create(Format::ARgb32, 8, 8).unwrap();
+            {
+                let c = Context::new(&tex).unwrap();
+                c.set_source_rgb(1.0, 1.0, 1.0);
+                let _ = c.paint();
+            }
+            tex.flush();
+            s.moon = Some(SkyMoon {
+                tex,
+                phase,
+                disc: RefCell::new(None),
+            });
+            s
+        }
+        // Where the disc lands at this window size, and how bright it must
+        // be. The field is left unseeded on purpose: only the moon should
+        // paint, so every lit pixel here is moonlight.
+        let box_lit = |s: &FxState, alpha_min: u8| -> usize {
+            let mut surf = ImageSurface::create(Format::ARgb32, 400, 300).unwrap();
+            {
+                let cr = Context::new(&surf).unwrap();
+                s.paint(&cr, 400.0, 300.0);
+            }
+            surf.flush();
+            let stride = surf.stride() as usize;
+            let data = surf.data().unwrap();
+            let mut lit = 0;
+            for y in 38..88 {
+                for x in 305..355 {
+                    if data[y * stride + x * 4 + 3] >= alpha_min {
+                        lit += 1;
+                    }
+                }
+            }
+            lit
+        };
+        // clear night, full moon: a fat bright disc
+        let s = moon(Effect::Stars, true, 0.5);
+        assert!(box_lit(&s, 140) > 300, "full moon should light up the corner");
+        // the same moon behind daytime clouds: nothing
+        let s = moon(Effect::Clouds, false, 0.5);
+        assert_eq!(box_lit(&s, 140), 0, "daylight hides the moon");
+        // behind night clouds: a ghost, faint but present
+        let s = moon(Effect::Clouds, true, 0.5);
+        assert!(box_lit(&s, 60) > 100, "night clouds keep a lunar ghost");
+        // a storm puts it away entirely
+        let s = moon(Effect::Rain, true, 0.5);
+        assert_eq!(box_lit(&s, 140), 0, "rain hides the moon");
+        // a new moon is not a grey disc: it is nothing at all
+        let s = moon(Effect::Stars, true, 0.02);
+        assert_eq!(box_lit(&s, 40), 0, "new moons do not show");
     }
 
     /// A field that quietly stops moving is a cheap but invisible regression.
