@@ -557,14 +557,17 @@ impl FxState {
             let _ = cr.paint_with_alpha(dim);
             let _ = cr.restore();
             let _ = cr.restore();
-            // the night side: shaded, never cut away — stars stay behind it
+            // the night side: shaded, never cut away — stars stay behind
+            // it — in earthshine, the faint glow light bounces off the
+            // Earth onto the moon's dark half: a shade *brighter* than the
+            // sky around it, so it reads as a soft disc, not a black cut
             let _ = cr.save();
             cr.translate(c, c);
             cr.rotate(m.tilt);
             if m.phase > 0.5 {
                 cr.scale(-1.0, 1.0); // waning: lit side on the left
             }
-            crate::window::shade_night_side(&cr, r, r * (TAU * m.phase).cos());
+            crate::window::shade_night_side(&cr, r, r * (TAU * m.phase).cos(), (0.16, 0.21, 0.30));
             let _ = cr.restore();
             // feather the rim: fade the outer fifth of the disc to nothing
             let _ = cr.save();
@@ -996,16 +999,22 @@ mod tests {
         let stride = surf.stride() as usize;
         let d = surf.data().unwrap();
         let px = |x: usize, y: usize, c: usize| -> u32 { d[y * stride + x * 4 + c] as u32 };
-        // disc: centre (328, 61), r 22
-        let lit_b = px(339, 61, 2); // sunlit side
+        // disc: centre (328, 61), r 22. ARgb32 stores B,G,R,A on little-endian.
+        let lit = px(339, 61, 1); // sunlit side, green channel
         let night_a = px(317, 61, 3); // night side, alpha
-        let night_b = px(317, 61, 2); // night side, blue
-        assert!(lit_b > 120, "lit terrain stays bright: {lit_b}");
+        let night_b = px(317, 61, 0); // night side, blue
+        let night_r = px(317, 61, 2); // night side, red
+        assert!(lit > 120, "lit terrain stays bright: {lit}");
         assert!(
             night_a >= 245,
             "the night side must hide stars behind it: alpha {night_a}"
         );
-        assert!(night_b < 90, "the night side reads as dark: {night_b}");
+        // earthshine: a dim blue-grey slate — dark, but not a black crescent
+        assert!(night_b < 110, "the night side stays dim: {night_b}");
+        assert!(
+            night_b > night_r + 12 && night_r > 20,
+            "the night side carries earthshine, not black: {night_r}/{night_b}"
+        );
     }
 
     /// The sky moon is spot-metered down: the photo's brutal crater contrast

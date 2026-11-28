@@ -3250,7 +3250,7 @@ fn moon_disc_widget(
             let _ = cr.restore();
             let _ = cr.restore();
             // night side shaded on top of the texture, never cut away
-            shade_night_side(cr, r, r * theta.cos());
+            shade_night_side(cr, r, r * theta.cos(), (0.02, 0.03, 0.06));
             let _ = cr.restore();
             // outline ring
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.30);
@@ -3287,15 +3287,24 @@ fn moon_disc_widget(
 /// caller has already rotated and mirrored: the disc minus the lit region,
 /// laid down in three passes so the shadow crosses the terminator as a
 /// fade rather than a hard cut — and fully opaque, because the real moon
-/// does not let stars shine through its night side.
-pub(crate) fn shade_night_side(cr: &gtk::cairo::Context, r: f64, e: f64) {
+/// does not let stars shine through its night side. `tone` is the colour
+/// of the shadow itself: near-black for a card floating on dark glass,
+/// but earthshine for the sky — the real night side glows faintly with
+/// light bounced off the Earth, sitting just *brighter* than the sky
+/// around it rather than as a black crescent cut out of it.
+pub(crate) fn shade_night_side(
+    cr: &gtk::cairo::Context,
+    r: f64,
+    e: f64,
+    tone: (f64, f64, f64),
+) {
     const TAU: f64 = std::f64::consts::TAU;
     let soft = (r * 0.10).max(1.0);
     cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
     for (off, a) in [(0.0f64, 0.96f64), (soft, 0.30), (2.0 * soft, 0.14)] {
         lit_path(cr, r, (e + off).min(r * 0.999));
         cr.arc(0.0, 0.0, r, 0.0, TAU);
-        cr.set_source_rgba(0.02, 0.03, 0.06, a);
+        cr.set_source_rgba(tone.0, tone.1, tone.2, a);
         let _ = cr.fill();
     }
 }
