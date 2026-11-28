@@ -88,7 +88,7 @@ fn frost_paint(w: &gtk::Widget, snap: &gtk::Snapshot) {
     let rect = gtk::graphene::Rect::new(0.0, 0.0, b.width().max(1.0), b.height().max(1.0));
     snap.save();
     snap.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(rect, 16.0));
-    snap.push_blur(12.0);
+    snap.push_blur(26.0);
     snap.append_texture(&tex, &rect);
     snap.pop();
     snap.pop();
@@ -357,6 +357,9 @@ pub struct WeatherWindow {
     order: Rc<RefCell<Vec<String>>>,
     unit: Rc<RefCell<String>>,
     cache: Rc<RefCell<HashMap<String, Forecast>>>,
+    /// When each cached forecast was fetched; drives stale-on-navigate and
+    /// the hourly auto-refresh.
+    fetched: Rc<RefCell<HashMap<String, std::time::Instant>>>,
     loading: Rc<RefCell<HashSet<String>>>,
     /// Bumped whenever the cache is invalidated wholesale (a unit switch).
     /// Fetches started before the bump carry the old unit, so their results
@@ -554,6 +557,7 @@ impl WeatherWindow {
             order: Rc::new(RefCell::new(Vec::new())),
             unit,
             cache: Rc::new(RefCell::new(HashMap::new())),
+            fetched: Rc::new(RefCell::new(HashMap::new())),
             loading: Rc::new(RefCell::new(HashSet::new())),
             gen: Rc::new(Cell::new(0)),
             restored: Rc::new(Cell::new(false)),
@@ -766,6 +770,32 @@ impl WeatherWindow {
         let st = self.clone();
         refresh_button.connect_clicked(move |_| {
             st.refresh_current();
+        });
+
+        // The hourly pulse: the visible city is refetched in the background
+        // once its data is an hour old, even if nobody presses refresh.
+        // Checked every ten minutes (so worst case a refresh lands at 70
+        // minutes), never while the window is hidden, and quietly — the
+        // current page stays up until the new data is in hand.
+        let st_h = self.clone();
+        glib::timeout_add_local(std::time::Duration::from_secs(10 * 60), move || {
+            if !st_h.window.is_mapped() {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(id) = st_h.current_id() {
+                if st_h.loading.borrow().contains(&id) {
+                    return glib::ControlFlow::Continue;
+                }
+                let stale = st_h
+                    .fetched
+                    .borrow()
+                    .get(&id)
+                    .is_some_and(|t| t.elapsed() >= Self::HOURLY_STALE);
+                if stale {
+                    st_h.load(&id, true);
+                }
+            }
+            glib::ControlFlow::Continue
         });
 
         // Flush the visible page to disk on quit, in case a swipe is still
@@ -1059,6 +1089,12 @@ impl WeatherWindow {
 
     // -- fetching -------------------------------------------------------------
 
+    /// Weather older than this is considered stale when the user navigates
+    /// to a city: the screen keeps showing it while a silent refresh runs.
+    const NAV_STALE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+    /// The visible city is refreshed automatically once its data is this old.
+    const HOURLY_STALE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
     fn ensure_loaded(self: &Rc<Self>, id: &str) {
         if self.loading.borrow().contains(id) {
             return;
@@ -1068,14 +1104,30 @@ impl WeatherWindow {
             if let Some(page) = self.pages.borrow().get(id) {
                 self.populate(page, &fc);
             }
+            // Stale-on-navigate: the city is on screen and its data is from
+            // another era — fetch again quietly, swapping the content in when
+            // it arrives (and keeping what's on screen if it does not).
+            let stale = self
+                .fetched
+                .borrow()
+                .get(id)
+                .is_some_and(|t| t.elapsed() >= Self::NAV_STALE);
+            if stale {
+                self.load(id, true);
+            }
             return;
         }
-        self.load(id);
+        self.load(id, false);
     }
 
-    fn load(self: &Rc<Self>, id: &str) {
+    /// Fetch (re)load a city. `quiet` keeps the current content on screen —
+    /// no spinner, no error page — for background refreshes; it only swaps
+    /// the page when better data actually arrives.
+    fn load(self: &Rc<Self>, id: &str, quiet: bool) {
         let Some(page) = self.pages.borrow().get(id).cloned() else { return };
-        page.show_loading();
+        if !quiet {
+            page.show_loading();
+        }
         self.loading.borrow_mut().insert(id.to_string());
         let my_gen = self.gen.get();
         let loc = page.location.clone();
@@ -1094,6 +1146,7 @@ impl WeatherWindow {
                 match res {
                     Ok(fc) => {
                         st.cache.borrow_mut().insert(id2.clone(), fc.clone());
+                        st.fetched.borrow_mut().insert(id2.clone(), std::time::Instant::now());
                         // Populate whenever it lands — adjacent carousel pages
                         // are visible on wide windows and must not spin forever.
                         if let Some(page) = st.pages.borrow().get(&id2) {
@@ -1102,8 +1155,12 @@ impl WeatherWindow {
                     }
                     Err(e) => {
                         eprintln!("weather: fetch failed for {id2}: {e}");
-                        if let Some(page) = st.pages.borrow().get(&id2) {
-                            page.show_error();
+                        // A quiet refresh that fails leaves the still-usable
+                        // data on screen; only a cold load may show the error.
+                        if !quiet {
+                            if let Some(page) = st.pages.borrow().get(&id2) {
+                                page.show_error();
+                            }
                         }
                     }
                 }
@@ -1124,7 +1181,8 @@ impl WeatherWindow {
             return;
         }
         self.cache.borrow_mut().remove(id);
-        self.load(id);
+        self.fetched.borrow_mut().remove(id);
+        self.load(id, false);
     }
 
     fn reload_all(self: &Rc<Self>) {
@@ -1134,9 +1192,10 @@ impl WeatherWindow {
         // limit.
         self.gen.set(self.gen.get() + 1);
         self.cache.borrow_mut().clear();
+        self.fetched.borrow_mut().clear();
         self.loading.borrow_mut().clear();
         if let Some(id) = self.current_id() {
-            self.load(&id);
+            self.load(&id, false);
         }
     }
 
