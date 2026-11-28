@@ -567,7 +567,13 @@ impl FxState {
             if m.phase > 0.5 {
                 cr.scale(-1.0, 1.0); // waning: lit side on the left
             }
-            crate::window::shade_night_side(&cr, r, r * (TAU * m.phase).cos(), (0.16, 0.21, 0.30));
+            crate::window::shade_night_side(
+                &cr,
+                r,
+                r * (TAU * m.phase).cos(),
+                (0.16, 0.21, 0.30),
+                1.0,
+            );
             let _ = cr.restore();
             // feather the rim: fade the outer fifth of the disc to nothing
             let _ = cr.save();
@@ -1209,5 +1215,32 @@ mod tests {
         assert!(frame_interval(Effect::Clouds) > frame_interval(Effect::Rain));
         assert!(frame_interval(Effect::Fog) > frame_interval(Effect::Snow));
         assert_eq!(frame_interval(Effect::None), u32::MAX);
+    }
+
+    /// The card's night side is a veil, not a blackout: laid over a bright
+    /// texture it must stay blue-silver (the maria still visible), never
+    /// the black crescent that made the disc read as a hole.
+    #[test]
+    fn the_card_veil_lets_the_moon_show_through() {
+        use gtk::cairo::{Context, Format, ImageSurface};
+        let mut surf = ImageSurface::create(Format::ARgb32, 100, 100).unwrap();
+        {
+            let cr = Context::new(&surf).unwrap();
+            cr.set_source_rgb(1.0, 1.0, 1.0); // the lit texture
+            let _ = cr.paint();
+            cr.translate(50.0, 50.0);
+            crate::window::shade_night_side(&cr, 45.0, 0.0, (0.05, 0.08, 0.16), 0.62);
+        }
+        surf.flush();
+        let stride = surf.stride() as usize;
+        let d = surf.data().unwrap();
+        let px = |x: usize, y: usize, c: usize| -> u32 { d[y * stride + x * 4 + c] as u32 };
+        // dark side of the terminator (terminator is vertical at e = 0);
+        // ARgb32 stores B,G,R,A on little-endian
+        let (r, g, b) = (px(15, 50, 2), px(15, 50, 1), px(15, 50, 0));
+        assert!(b > 90, "the veiled side stays moon-bright, not black: {b}");
+        assert!(b > r + 12 && g > r, "and it dims towards midnight blue: {r}/{g}/{b}");
+        // the lit side is untouched
+        assert_eq!((px(85, 50, 0), px(85, 50, 1), px(85, 50, 2)), (255, 255, 255));
     }
 }

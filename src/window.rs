@@ -3249,8 +3249,9 @@ fn moon_disc_widget(
             let _ = cr.paint();
             let _ = cr.restore();
             let _ = cr.restore();
-            // night side shaded on top of the texture, never cut away
-            shade_night_side(cr, r, r * theta.cos(), (0.02, 0.03, 0.06));
+            // night side veiled, never blacked out: the maria keep
+            // showing through the shadow like the reference moon
+            shade_night_side(cr, r, r * theta.cos(), (0.05, 0.08, 0.16), 0.62);
             let _ = cr.restore();
             // outline ring
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.30);
@@ -3286,17 +3287,19 @@ fn moon_disc_widget(
 /// Paint the moon's night side in the disc-centred coordinate system the
 /// caller has already rotated and mirrored: the disc minus the lit region,
 /// laid down in three passes so the shadow crosses the terminator as a
-/// fade rather than a hard cut — and fully opaque, because the real moon
-/// does not let stars shine through its night side. `tone` is the colour
-/// of the shadow itself: near-black for a card floating on dark glass,
-/// but earthshine for the sky — the real night side glows faintly with
-/// light bounced off the Earth, sitting just *brighter* than the sky
-/// around it rather than as a black crescent cut out of it.
+/// fade rather than a hard cut. `tone` is the colour of the shadow itself
+/// and `veil` how strongly it sits on the texture: the sky wants a full
+/// opaque veil of earthshine (the real night side glows faintly with
+/// light bounced off the Earth, and no star may shine through the moon),
+/// while the card floats on glass and only needs a translucent slate
+/// veil — the moon keeps its face, the dark side just dims towards
+/// midnight blue instead of turning black.
 pub(crate) fn shade_night_side(
     cr: &gtk::cairo::Context,
     r: f64,
     e: f64,
     tone: (f64, f64, f64),
+    veil: f64,
 ) {
     const TAU: f64 = std::f64::consts::TAU;
     let soft = (r * 0.10).max(1.0);
@@ -3304,7 +3307,7 @@ pub(crate) fn shade_night_side(
     for (off, a) in [(0.0f64, 0.96f64), (soft, 0.30), (2.0 * soft, 0.14)] {
         lit_path(cr, r, (e + off).min(r * 0.999));
         cr.arc(0.0, 0.0, r, 0.0, TAU);
-        cr.set_source_rgba(tone.0, tone.1, tone.2, a);
+        cr.set_source_rgba(tone.0, tone.1, tone.2, (a * veil).min(1.0));
         let _ = cr.fill();
     }
 }
