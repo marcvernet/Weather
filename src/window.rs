@@ -3248,13 +3248,11 @@ fn moon_disc_widget(
             let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
             let r = (w.min(h) as f64) / 2.0 - 3.0;
             let theta = TAU * phase;
-            // the whole disc hangs at the sky's angle
+            // The near side never flips: the maria hang at the sky's angle,
+            // north up, whether the moon is waxing or waning.
             let _ = cr.save();
             cr.translate(cx, cy);
             cr.rotate(tilt);
-            if !waxing {
-                cr.scale(-1.0, 1.0); // waning: lit side on the left
-            }
             // texture clipped to the disc
             let _ = cr.save();
             cr.arc(0.0, 0.0, r, 0.0, TAU);
@@ -3265,9 +3263,17 @@ fn moon_disc_widget(
             let _ = cr.paint();
             let _ = cr.restore();
             let _ = cr.restore();
-            // night side veiled, never blacked out: the maria keep
-            // showing through the shadow like the reference moon
+            // The shadow is the only thing that changes sides: it faces
+            // away from the sun, so a waning moon keeps its geography and
+            // simply loses the right-hand half of its light. The night
+            // side is veiled, never blacked out: the maria keep showing
+            // through like the reference moon.
+            let _ = cr.save();
+            if !waxing {
+                cr.scale(-1.0, 1.0);
+            }
             shade_night_side(cr, r, r * theta.cos(), (0.05, 0.08, 0.16), 0.62);
+            let _ = cr.restore();
             let _ = cr.restore();
             // no outline ring: an opaque textured disc draws its own edge
         });

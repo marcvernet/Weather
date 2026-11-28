@@ -1220,6 +1220,74 @@ mod tests {
     /// The card's night side is a veil, not a blackout: laid over a bright
     /// texture it must stay blue-silver (the maria still visible), never
     /// the black crescent that made the disc read as a hole.
+    /// The near side of the moon never flips: a waning moon keeps its
+    /// geography and simply loses the other half of its light. This
+    /// regression test draws a fake mare into the top-left of the texture
+    /// and demands it stays top-left — at full and at a waning gibbous —
+    /// with the shadow, not the maria, changing sides.
+    #[test]
+    fn the_moon_never_shows_its_far_side() {
+        use gtk::cairo::{Context, Format, ImageSurface};
+        let s = state(Effect::Stars);
+        let tex = ImageSurface::create(Format::ARgb32, 20, 20).unwrap();
+        {
+            let c = Context::new(&tex).unwrap();
+            c.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = c.paint();
+            c.set_source_rgb(0.1, 0.1, 0.1);
+            let _ = c.rectangle(0.0, 0.0, 9.0, 9.0); // a Mare Imbrium stand-in
+            let _ = c.fill();
+        }
+        tex.flush();
+        // disc r 30 → surface 66², centre 33; texture maps onto [3, 63]
+        let disc = |phase: f64| {
+            let m = SkyMoon {
+                tex: tex.clone(),
+                phase,
+                tilt: 0.0,
+                disc: RefCell::new(None),
+            };
+            let surf = s.moon_disc(&m, 30.0);
+            let n = surf.width();
+            // bake onto black: the cached disc holds another Rust handle,
+            // and cairo only lends pixel data to the unique one
+            let mut bg = ImageSurface::create(Format::ARgb32, n, n).unwrap();
+            {
+                let cr = Context::new(&bg).unwrap();
+                cr.set_source_rgb(0.0, 0.0, 0.0);
+                let _ = cr.paint();
+                let _ = cr.set_source_surface(&surf, 0.0, 0.0);
+                let _ = cr.paint();
+            }
+            bg.flush();
+            let stride = bg.stride() as usize;
+            let d = bg.data().unwrap().to_vec();
+            move |x: i32, y: i32| -> (u32, u32, u32) {
+                let i = (y as usize) * stride + (x as usize) * 4;
+                (d[i + 2] as u32, d[i + 1] as u32, d[i + 0] as u32) // R,G,B
+            }
+        };
+        // full moon: the mare sits top left, highlands top right
+        let px = disc(0.5);
+        let (mare, _, _) = px(18, 18);
+        let (high, _, _) = px(48, 18);
+        assert!(
+            high > mare + 90,
+            "the mare must sit top left, north up: {mare} vs {high}"
+        );
+        // waning third quarter: the shadow takes the right side, but the
+        // mare — now on the lit side — is still exactly where it was
+        let px = disc(0.75);
+        let (mare, _, _) = px(18, 18);
+        let (lit, _, _) = px(18, 48);
+        let (sh_r, _, sh_b) = px(48, 48);
+        assert!(mare < 80 && lit > 140, "lit side keeps its geography: {mare}/{lit}");
+        assert!(
+            sh_r < 90 && sh_b < 110,
+            "the right side, not the maria, is in shadow: {sh_r}/{sh_b}"
+        );
+    }
+
     #[test]
     fn the_card_veil_lets_the_moon_show_through() {
         use gtk::cairo::{Context, Format, ImageSurface};
