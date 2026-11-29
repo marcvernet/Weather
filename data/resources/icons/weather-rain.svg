@@ -35,11 +35,17 @@
       <stop offset="0.2" stop-color="#e2eeff" stop-opacity="0.1"/>
       <stop offset="0.35" stop-color="#dcebff" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="rim-bottom" gradientUnits="userSpaceOnUse" x1="0" y1="107" x2="0" y2="109.3">
+    <linearGradient id="rim-bottom-blue" gradientUnits="userSpaceOnUse" x1="0" y1="107" x2="0" y2="109.3">
       <stop offset="0" stop-color="#8fbfff" stop-opacity="0"/>
       <stop offset="0.45" stop-color="#93c4ff" stop-opacity="0.55"/>
       <stop offset="0.8" stop-color="#ace2fd" stop-opacity="0.9"/>
       <stop offset="1" stop-color="#b8eafe" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rim-bottom-neutral" gradientUnits="userSpaceOnUse" x1="0" y1="107" x2="0" y2="109.3">
+      <stop offset="0" stop-color="#dfe6f2" stop-opacity="0"/>
+      <stop offset="0.45" stop-color="#e8edf6" stop-opacity="0.5"/>
+      <stop offset="0.8" stop-color="#f2f6fc" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#f6f9fe" stop-opacity="0"/>
     </linearGradient>
     <filter id="cast" x="-30%" y="-30%" width="160%" height="180%">
       <feGaussianBlur stdDeviation="2.2"/>
@@ -77,7 +83,7 @@
       </g>
           <g clip-path="url(#cloud)" mask="url(#lit-edge)">
         <rect width="128" height="128" fill="url(#rim-top)"/>
-        <rect width="128" height="128" fill="url(#rim-bottom)"/>
+        <rect width="128" height="128" fill="url(#rim-bottom-blue)"/>
       </g>
         </g>
     <g transform="translate(31 33) scale(0.4000) translate(-58.7 -71.5)">
@@ -95,7 +101,7 @@
       </g>
           <g clip-path="url(#cloud)" mask="url(#lit-edge)">
         <rect width="128" height="128" fill="url(#rim-top)"/>
-        <rect width="128" height="128" fill="url(#rim-bottom)"/>
+        <rect width="128" height="128" fill="url(#rim-bottom-blue)"/>
       </g>
         </g>
     <g fill="url(#drop-g)">
