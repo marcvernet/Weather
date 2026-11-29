@@ -1581,7 +1581,6 @@ impl WeatherWindow {
         let toggle_group = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .css_classes(["linked", "hourly-toggle"])
-            .margin_end(10)
             .valign(gtk::Align::Center)
             .build();
         let mode_btn = |res: &str| -> gtk::ToggleButton {
@@ -1809,12 +1808,11 @@ impl WeatherWindow {
         );
         rebuild();
         hourly_scroll.set_child(Some(&hourly_box));
+        // No margins of its own: `inner` already keeps the page column at a
+        // uniform inset, and cards that add their own drift out of line
+        // with the labels above them and the detail cards below.
         let hourly_card = glass_box(&["weather-card"], 0);
         hourly_card.set_hexpand(true);
-        hourly_card.set_margin_start(10);
-        hourly_card.set_margin_end(10);
-        hourly_card.set_margin_top(6);
-        hourly_card.set_margin_bottom(6);
         hourly_card.append(&hourly_scroll);
         hourly_card.append(&precip_note);
         inner.append(&hourly_card);
@@ -1822,10 +1820,6 @@ impl WeatherWindow {
         // ----- 10-day forecast -----
         inner.append(&self.section_label("10-Day Forecast"));
         let daily_card = glass_box(&["weather-card"], 2);
-        daily_card.set_margin_start(10);
-        daily_card.set_margin_end(10);
-        daily_card.set_margin_top(6);
-        daily_card.set_margin_bottom(6);
         let week_min =
             fc.daily.temperature_2m_min.iter().cloned().fold(f64::INFINITY, f64::min);
         let week_max =
