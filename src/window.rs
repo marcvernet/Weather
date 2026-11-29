@@ -1633,6 +1633,15 @@ impl WeatherWindow {
         let precs = fc.hourly.precipitation.clone();
         let wspd = fc.hourly.wind_speed_10m.clone();
         let wdir = fc.hourly.wind_direction_10m.clone();
+        // Sunrise and sunset as (ISO time, word): the strip slips each one
+        // in after the hour that contains it.
+        let sun_events: Vec<(String, &'static str)> = fc
+            .daily
+            .sunrise
+            .iter()
+            .map(|t| (t.clone(), "Sunrise"))
+            .chain(fc.daily.sunset.iter().map(|t| (t.clone(), "Sunset")))
+            .collect();
         let mode_cell = self.hourly_mode.clone();
         let box_for_rebuild = hourly_box.clone();
         let precip_note = gtk::Label::builder()
@@ -1748,6 +1757,20 @@ impl WeatherWindow {
                     }
                 }
                 box_for_rebuild.append(&cell);
+                // The sun's own hours get a cell between the hours: only in
+                // the conditions strip, where a picture and a word are what
+                // a cell is made of. (The times are ISO and same-zone, so
+                // comparing their strings orders them like instants.)
+                if matches!(mode, HourlyMode::Conditions) {
+                    if let (Some(t0), Some(t1)) = (times.get(i), times.get(i + 1)) {
+                        for (t, kind) in sun_events
+                            .iter()
+                            .filter(|(t, _)| t.as_str() > t0.as_str() && t.as_str() <= t1.as_str())
+                        {
+                            box_for_rebuild.append(&sun_event_cell(t, kind));
+                        }
+                    }
+                }
             }
             note_for_rebuild.set_visible(matches!(mode, HourlyMode::Precipitation));
         });
@@ -2975,6 +2998,31 @@ fn dark_subpath(cr: &gtk::cairo::Context, r: f64, e: f64) {
         cr.line_to(e * t.cos(), r * t.sin());
     }
     cr.close_path();
+}
+
+/// A sunrise or sunset standing between two hours of the strip: its exact
+/// minute where the hours around it have room only for one, the sun at the
+/// horizon with the arrow of its errand, and the word for what it is.
+fn sun_event_cell(time: &str, kind: &str) -> gtk::Box {
+    let cell = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .css_classes(["hourly-cell", "sun-event"])
+        .build();
+    cell.append(&centered_label(
+        &api::fmt_clock(time),
+        &["hourly-time", "sun-event-time"],
+    ));
+    let icon = gtk::Image::from_resource(if kind == "Sunrise" {
+        "/com/github/marcvernet/Weather/icons/hourly-sunrise.svg"
+    } else {
+        "/com/github/marcvernet/Weather/icons/hourly-sunset.svg"
+    });
+    icon.set_pixel_size(30);
+    cell.append(&icon);
+    cell.append(&centered_label(" ", &["hourly-pop"]));
+    cell.append(&centered_label(kind, &["hourly-temp"]));
+    cell
 }
 
 fn centered_label(text: &str, classes: &[&str]) -> gtk::Label {

@@ -196,6 +196,12 @@ toolbarview.detail-view button {
 .hourly-pop-hot {
   color: #ffd27f;
 }
+/* the sun's own cell keeps its minute: bold and full white, so the exact
+   time reads as firmly as the word under the icon */
+.hourly-cell.sun-event label.hourly-time {
+  font-weight: 700;
+  color: #ffffff;
+}
 
 /* segmented Conditions / Precipitation / Wind toggle */
 .hourly-toggle button {

@@ -28,6 +28,8 @@
     <file>icons/card-dew.svg</file>
     <file>icons/card-humidity.svg</file>
     <file>icons/card-visibility.svg</file>
+    <file>icons/hourly-sunrise.svg</file>
+    <file>icons/hourly-sunset.svg</file>
     <file>icons/card-rain.svg</file>
     <file>moon/moon.jpg</file>
   </gresource>
