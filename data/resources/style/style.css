@@ -137,15 +137,44 @@ flowbox flowboxchild.clickable-card:hover .weather-card {
   color: rgba(255, 255, 255, 0.85);
 }
 
-/* ---------- Precipitation forecast banner ---------- */
-.banner-label {
-  font-size: 14px;
-  font-weight: 600;
+/* ---------- The alert banner: the one promise the app makes ---------- */
+/* Brighter glass than a card, the condition's own icon, and a small line
+   under the promise saying when the forecast was taken — an alert that
+   counts down has to say what clock it counts against. */
+.alert-banner {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.21),
+    rgba(255, 255, 255, 0.1)
+  );
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 16px;
+  padding: 10px 8px 10px 14px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28);
+}
+.alert-title {
+  font-size: 15px;
+  font-weight: 700;
   color: #ffffff;
-  padding: 7px 13px;
-  border-radius: 11px;
-  background-color: rgba(0, 0, 0, 0.36);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.alert-meta {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.66);
+}
+.alert-dismiss {
+  min-width: 0;
+  min-height: 0;
+  padding: 7px;
+  margin: 0;
+  border: none;
+  border-radius: 999px;
+  background: none;
+  box-shadow: none;
+  -gtk-icon-shadow: none;
+}
+.alert-dismiss:hover {
+  background: rgba(255, 255, 255, 0.17);
 }
 
 /* ---------- Card detail dialogs ---------- */

@@ -594,6 +594,14 @@ pub fn parse_naive(s: &str) -> Option<chrono::NaiveDateTime> {
     chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").ok()
 }
 
+/// Minutes on the city's own clock, in the same space as `iso_minutes`:
+/// Open-Meteo's times arrive as naive local strings, so the wall clock made
+/// local by the forecast's own offset is what they can be compared with.
+/// (The offset is added before the division — some zones are not whole hours.)
+pub fn city_minutes(utc_offset_seconds: i64) -> i64 {
+    (chrono::Utc::now().timestamp() + utc_offset_seconds).div_euclid(60)
+}
+
 pub fn fmt_hour(s: &str) -> String {
     match parse_naive(s) {
         Some(dt) => format!("{}", dt.format("%l %p")).trim().to_string(),
@@ -685,6 +693,23 @@ pub fn uv_label(uv: f64) -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The city clock and Open-Meteo's naive local strings are the same
+    /// space: a minute written out from the wall clock reads back as itself.
+    #[test]
+    fn the_city_clock_reads_like_the_forecasts_times() {
+        for offset in [0i64, 3600, -18000, 19800 /* +05:45, not a whole hour */] {
+            let secs = chrono::Utc::now().timestamp() + offset;
+            let local = chrono::DateTime::from_timestamp(secs, 0).unwrap();
+            let written = local.format("%Y-%m-%dT%H:%M").to_string();
+            let claimed = iso_minutes(&written).unwrap();
+            let measured = city_minutes(offset);
+            assert!(
+                (claimed - measured).abs() <= 1,
+                "{written} at offset {offset}: {claimed} vs {measured}"
+            );
+        }
+    }
 
     /// A response shaped like Open-Meteo's, carrying only what the sky logic
     /// reads. Rows are at 13:00 / 14:00 / 15:00 and 13:00 / 13:15 / 13:30.

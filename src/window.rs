@@ -1492,7 +1492,8 @@ impl WeatherWindow {
             let mt = &fc.minutely_15.time;
             let mp = &fc.minutely_15.precipitation;
             let mc = &fc.minutely_15.weather_code;
-            let mut parts: Vec<String> = Vec::new();
+            let mut alert: Option<Alert> = None;
+            let mut notes: Vec<String> = Vec::new();
             if mt.len() >= 2 && mp.len() == mt.len() {
                 // Align to the first slot at or after "now" (the series is
                 // requested with past_minutes_15=0 but be defensive).
@@ -1506,7 +1507,10 @@ impl WeatherWindow {
                     Some(api::iso_minutes(mt.get(i)?)? - api::iso_minutes(mt.get(base)?)?)
                 };
                 let kind = |c: u16| -> &'static str {
-                    if c >= 71 {
+                    if c >= 95 {
+                        // 95, 96, 99: thunder, with or without hail
+                        "Thunderstorm"
+                    } else if c >= 71 {
                         "Snow"
                     } else if (51..=67).contains(&c) {
                         "Rain"
@@ -1514,39 +1518,62 @@ impl WeatherWindow {
                         "Precipitation"
                     }
                 };
-                let in_text = |m: i64| -> String {
-                    if m < 60 {
-                        format!("{m} min")
-                    } else if m < 120 {
-                        format!("{m} min")
-                    } else {
-                        format!("{} h {} min", m / 60, m % 60)
-                    }
-                };
                 let raining_now = current.precipitation >= 0.05
                     || mp.get(base).copied().unwrap_or(0.0) >= 0.05;
                 let horizon = (base + 17).min(mp.len()); // ~4 h ahead
+                // The banner wears the condition's own icon, night or day,
+                // so it says rain or snow before you read a word of it.
+                let day = current.is_day == 1;
+                let due = |i: usize,
+                           k: &'static str,
+                           phase: AlertPhase,
+                           text: String,
+                           code: u16| Alert {
+                    kind: k,
+                    phase,
+                    target: mt.get(i).cloned(),
+                    text,
+                    icon: api::icon_resource(code, day),
+                };
                 if raining_now {
                     if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] < 0.05) {
                         if let Some(m) = mins_at(i) {
                             if m <= 120 {
-                                parts.push(format!(
-                                    "{} ending in {}",
-                                    kind(current.weather_code),
-                                    in_text(m)
+                                let k = kind(current.weather_code);
+                                // What is ending is what is falling now, so
+                                // the banner wears today's sky, not the dry
+                                // slot that ends it.
+                                alert = Some(due(
+                                    i,
+                                    k,
+                                    AlertPhase::Ending,
+                                    format!("{} ending in {}", k, in_text(m)),
+                                    current.weather_code,
                                 ));
                             }
                         }
                     }
                 } else if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] >= 0.1) {
-                    let k = kind(*mc.get(i).unwrap_or(&61));
+                    let code = *mc.get(i).unwrap_or(&61);
+                    let k = kind(code);
                     match mins_at(i) {
-                        Some(m) if m <= 120 => {
-                            parts.push(format!("{} starting in {}", k, in_text(m)))
-                        }
-                        Some(_) => {
-                            parts.push(format!("{} around {}", k, api::fmt_clock(&mt[i])))
-                        }
+                        // Two hours or less: a countdown. Further: a whole
+                        // hour's forecast, which the banner still keeps the
+                        // date of — and sharpens as it gets closer.
+                        Some(m) if m <= 120 => alert = Some(due(
+                            i,
+                            k,
+                            AlertPhase::Starting,
+                            format!("{} starting in {}", k, in_text(m)),
+                            code,
+                        )),
+                        Some(_) => alert = Some(due(
+                            i,
+                            k,
+                            AlertPhase::Around,
+                            format!("{} around {}", k, api::fmt_clock(&mt[i])),
+                            code,
+                        )),
                         None => {}
                     }
                 }
@@ -1556,18 +1583,30 @@ impl WeatherWindow {
             if wintry {
                 if let Some(h) = fc.hourly.freezing_level_height.get(start).and_then(|v| *v) {
                     if (100.0..3000.0).contains(&h) {
-                        parts.push(format!("snow above {} m", (h / 50.0).round() * 50.0));
+                        notes.push(format!("snow above {} m", (h / 50.0).round() * 50.0));
                     }
                 }
             }
-            if !parts.is_empty() {
-                inner.append(
-                    &gtk::Label::builder()
-                        .label(&parts.join("  ·  "))
-                        .css_classes(["banner-label"])
-                        .xalign(0.0)
-                        .build(),
-                );
+            match (&alert, notes.is_empty()) {
+                (Some(a), _) => inner.append(&alert_banner(
+                    a,
+                    &fc.current.time,
+                    fc.utc_offset_seconds,
+                    &notes,
+                )),
+                (None, false) => {
+                    // Nothing due, but the sky still has something to say.
+                    let text = notes.join("  ·  ");
+                    let a = Alert {
+                        kind: "Snow",
+                        phase: AlertPhase::Note,
+                        target: None,
+                        text,
+                        icon: api::icon_resource(73, current.is_day == 1),
+                    };
+                    inner.append(&alert_banner(&a, &fc.current.time, fc.utc_offset_seconds, &[]));
+                }
+                (None, true) => {}
             }
         }
 
@@ -3019,6 +3058,166 @@ fn sun_event_cell(time: &str, kind: &str) -> gtk::Box {
     cell
 }
 
+// ---------------------------------------------------------------------------
+// The alert banner: the one promise the app makes about the future
+// ---------------------------------------------------------------------------
+
+/// What the banner is waiting for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlertPhase {
+    /// dry now, wet at the minute it counts to
+    Starting,
+    /// wet now, dry at the minute it counts to
+    Ending,
+    /// two hours off or more, so named by its hour rather than a countdown
+    Around,
+    /// nothing due: a fact about the sky, "snow above 400 m"
+    Note,
+}
+
+/// A promise kept as data — what is coming, which way it is going, the exact
+/// minute it is due in the data's own clock, and the sentence it first
+/// arrived as — so the banner can be said again later, in the present tense.
+#[derive(Clone)]
+struct Alert {
+    kind: &'static str,
+    phase: AlertPhase,
+    target: Option<String>,
+    text: String,
+    icon: String,
+}
+
+/// "45 min", "1 h 5 min".
+fn in_text(m: i64) -> String {
+    if m < 60 {
+        format!("{m} min")
+    } else {
+        format!("{} h {} min", m / 60, m % 60)
+    }
+}
+
+/// What the banner says about an event `mins` away, or `None` once the minute
+/// is spent: a promise the day has already had is not news, and an alert that
+/// goes on making it misrepresents the sky. Eight minutes of grace first,
+/// since the series is fifteen minutes wide and a slot can run a few minutes
+/// late without being a lie.
+fn alert_text(a: &Alert, mins: i64) -> Option<String> {
+    if a.phase == AlertPhase::Note {
+        return Some(a.text.clone()); // a fact, not a countdown
+    }
+    if mins < -8 {
+        return None;
+    }
+    match a.phase {
+        AlertPhase::Note => Some(a.text.clone()),
+        AlertPhase::Around if mins > 120 => Some(a.text.clone()),
+        // close enough now to be worth counting
+        AlertPhase::Around | AlertPhase::Starting if mins > 0 => {
+            Some(format!("{} starting in {}", a.kind, in_text(mins)))
+        }
+        AlertPhase::Around | AlertPhase::Starting => Some(format!("{} now", a.kind)),
+        AlertPhase::Ending if mins > 0 => {
+            Some(format!("{} ending in {}", a.kind, in_text(mins)))
+        }
+        AlertPhase::Ending => Some(format!("{} clearing", a.kind)),
+    }
+}
+
+/// The line under the promise: the minute the forecast was taken, how long
+/// ago that has since become, and any note that came with the alert.
+fn alert_meta(said_at: &str, offset: i64, notes: &[String]) -> String {
+    let mut bits = vec![format!("Forecast at {}", api::fmt_clock(said_at))];
+    if let Some(said) = api::iso_minutes(said_at) {
+        let age = api::city_minutes(offset) - said;
+        if age >= 10 {
+            bits.push(if age < 60 {
+                format!("{age} min old")
+            } else {
+                format!("{} h old", age / 60)
+            });
+        }
+    }
+    bits.extend_from_slice(notes);
+    bits.join("  ·  ")
+}
+
+/// The banner: the promise, the condition's own icon, the minute the forecast
+/// was read, and a cross to put it away until the next update. It also keeps
+/// its own clock — the minutes are measured against the city's real minute,
+/// not the minute the page happened to be built — so a window left open all
+/// evening cannot go on promising rain that arrived an hour ago.
+fn alert_banner(a: &Alert, said_at: &str, offset: i64, notes: &[String]) -> gtk::Box {
+    let bar = glass_box(&["alert-banner"], 0);
+    bar.set_orientation(gtk::Orientation::Horizontal);
+    bar.set_spacing(12);
+
+    let icon = gtk::Image::from_resource(&a.icon);
+    icon.set_pixel_size(34);
+    icon.set_valign(gtk::Align::Center);
+    bar.append(&icon);
+
+    let lines = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(1)
+        .hexpand(true)
+        .valign(gtk::Align::Center)
+        .build();
+    let title = gtk::Label::builder()
+        .label(&a.text)
+        .css_classes(["alert-title"])
+        .xalign(0.0)
+        .build();
+    let meta = gtk::Label::builder()
+        .label(alert_meta(said_at, offset, notes))
+        .css_classes(["alert-meta"])
+        .xalign(0.0)
+        .build();
+    lines.append(&title);
+    lines.append(&meta);
+    bar.append(&lines);
+
+    let dismiss = gtk::Button::builder()
+        .css_classes(["flat", "alert-dismiss"])
+        .tooltip_text("Dismiss until the next update")
+        .valign(gtk::Align::Center)
+        .build();
+    let cross =
+        gtk::Image::from_resource("/com/github/marcvernet/Weather/icons/alert-dismiss.svg");
+    cross.set_pixel_size(14);
+    dismiss.set_child(Some(&cross));
+    let away = bar.clone();
+    dismiss.connect_clicked(move |_| away.set_visible(false));
+    bar.append(&dismiss);
+
+    // Half a minute is finer than anyone reads a countdown by, and cheap
+    // enough to run. The widgets are held weakly: when the page is rebuilt
+    // for the next update, this timer simply has nothing left to say.
+    let (t_w, m_w, b_w) = (title.downgrade(), meta.downgrade(), bar.downgrade());
+    let (alert, said, notes) = (a.clone(), said_at.to_string(), notes.to_vec());
+    glib::timeout_add_local(std::time::Duration::from_secs(30), move || {
+        let (Some(t), Some(m), Some(b)) = (t_w.upgrade(), m_w.upgrade(), b_w.upgrade()) else {
+            return glib::ControlFlow::Break;
+        };
+        let now = api::city_minutes(offset);
+        if api::iso_minutes(&said).is_some_and(|s| now - s > 3 * 60) {
+            b.set_visible(false); // three hours since the sky was read
+            return glib::ControlFlow::Break;
+        }
+        if let Some(due) = alert.target.as_deref().and_then(api::iso_minutes) {
+            match alert_text(&alert, due - now) {
+                Some(text) => t.set_text(&text),
+                None => {
+                    b.set_visible(false); // the promised minute is spent
+                    return glib::ControlFlow::Break;
+                }
+            }
+        }
+        m.set_text(&alert_meta(&said, offset, &notes));
+        glib::ControlFlow::Continue
+    });
+    bar
+}
+
 fn centered_label(text: &str, classes: &[&str]) -> gtk::Label {
     let l = gtk::Label::builder().label(text).build();
     for c in classes {
@@ -4318,10 +4517,132 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
 #[cfg(test)]
 mod tests {
     use super::{
-        days_to_full, j2000_days, moon_geometry_at, paint_moon_disc, phase_at, phase_name,
-        shade_night_side,
+        alert_banner, alert_meta, alert_text, days_to_full, j2000_days, moon_geometry_at,
+        paint_moon_disc, phase_at, phase_name, shade_night_side, Alert, AlertPhase,
     };
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+    /// Building any widget needs GTK awake, which needs a display to open.
+    /// A machine with none — a build server, say — has nothing to check
+    /// here, so the widget test bows out rather than fail.
+    fn gtk_up() -> bool {
+        static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *READY.get_or_init(|| gtk::init().is_ok())
+    }
+
+    /// The banner as it is built: the sentence, the minute the forecast was
+    /// read, and a cross that puts the whole thing away. Widgets are built
+    /// here, never drawn.
+    #[test]
+    fn the_banner_says_the_promise_and_its_minute() {
+        if !gtk_up() {
+            return;
+        }
+        use gio::prelude::ListModelExt;
+        use glib::prelude::Cast;
+        use gtk::prelude::{ButtonExt, WidgetExt};
+        let a = Alert {
+            kind: "Rain",
+            phase: AlertPhase::Starting,
+            target: Some("2026-11-29T22:00".into()),
+            text: "Rain starting in 45 min".into(),
+            icon: "/com/github/marcvernet/Weather/icons/weather-rain.svg".into(),
+        };
+        let bar = alert_banner(&a, "2026-11-29T21:15", 3600, &["snow above 400 m".into()]);
+        let parts = bar.observe_children();
+        assert_eq!(parts.n_items(), 3, "icon, words, cross");
+
+        let words_box = parts.item(1).unwrap().downcast::<gtk::Box>().unwrap();
+        let words = words_box.observe_children();
+        let title = words.item(0).unwrap().downcast::<gtk::Label>().unwrap();
+        let meta = words.item(1).unwrap().downcast::<gtk::Label>().unwrap();
+        assert_eq!(title.text().as_str(), "Rain starting in 45 min");
+        let meta = meta.text();
+        assert!(meta.contains("Forecast at 9:15 PM"), "{meta}");
+        assert!(meta.ends_with("  ·  snow above 400 m"), "{meta}");
+
+        parts
+            .item(2)
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        assert!(!bar.is_visible(), "the cross puts the banner away");
+    }
+
+    /// The alert counts down, says the thing is happening, then stops saying
+    /// it — and a fact about the sky never pretends to be a countdown.
+    #[test]
+    fn the_alert_counts_down_and_then_retires() {
+        let due = |phase| Alert {
+            kind: "Rain",
+            phase,
+            target: None,
+            text: "Rain around 4 PM".into(),
+            icon: String::new(),
+        };
+        let said = |phase, mins| alert_text(&due(phase), mins).unwrap();
+        assert_eq!(said(AlertPhase::Starting, 45), "Rain starting in 45 min");
+        assert_eq!(said(AlertPhase::Starting, 95), "Rain starting in 1 h 35 min");
+        assert_eq!(said(AlertPhase::Starting, 2), "Rain starting in 2 min");
+        assert_eq!(said(AlertPhase::Starting, 0), "Rain now");
+        assert_eq!(said(AlertPhase::Starting, -8), "Rain now");
+        assert_eq!(said(AlertPhase::Ending, 20), "Rain ending in 20 min");
+        assert_eq!(said(AlertPhase::Ending, -3), "Rain clearing");
+        // Nine minutes past the minute and the news is stale: no sentence at
+        // all, which is how the banner gets put away.
+        assert_eq!(alert_text(&due(AlertPhase::Starting), -9), None);
+        assert_eq!(alert_text(&due(AlertPhase::Ending), -60), None);
+        // Far off, it keeps its hour; near, it earns a countdown.
+        assert_eq!(said(AlertPhase::Around, 180), "Rain around 4 PM");
+        assert_eq!(said(AlertPhase::Around, 40), "Rain starting in 40 min");
+        // A note is a fact: no countdown, and no expiry on the word itself.
+        let note = Alert {
+            kind: "Snow",
+            phase: AlertPhase::Note,
+            target: None,
+            text: "snow above 400 m".into(),
+            icon: String::new(),
+        };
+        assert_eq!(alert_text(&note, 999).as_deref(), Some("snow above 400 m"));
+        assert_eq!(alert_text(&note, -600).as_deref(), Some("snow above 400 m"));
+    }
+
+    /// The small line says when the sky was read, and admits how long ago
+    /// that really was once the page has been left open on it.
+    #[test]
+    fn the_alert_admits_its_own_age() {
+        let offset = 3600i64;
+        // A minute written the way Open-Meteo writes them: the city's own
+        // clock, naive.
+        let at = |mins: i64| {
+            let secs = crate::api::city_minutes(offset) * 60 + mins * 60;
+            chrono::DateTime::from_timestamp(secs, 0)
+                .unwrap()
+                .naive_utc()
+                .format("%Y-%m-%dT%H:%M")
+                .to_string()
+        };
+        let fresh = alert_meta(&at(0), offset, &[]);
+        assert_eq!(
+            fresh,
+            format!("Forecast at {}", crate::api::fmt_clock(&at(0)))
+        );
+        // The age is counted between two readings of the same clock, so it
+        // can land a minute either side of the truth.
+        let aged = alert_meta(&at(-23), offset, &[]);
+        assert!(
+            ["22 min old", "23 min old", "24 min old"]
+                .iter()
+                .any(|s| aged.contains(s)),
+            "{aged}"
+        );
+        assert!(alert_meta(&at(-95), offset, &[]).contains("1 h old"));
+        assert!(
+            alert_meta(&at(-3), offset, &["snow above 400 m".into()])
+                .ends_with("  ·  snow above 400 m")
+        );
+    }
 
     /// Days since the J2000 epoch (2000-01-01 12:00 UTC): civil calendar,
     /// no chrono needed (Hinnant's days-from-civil).

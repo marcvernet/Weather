@@ -30,6 +30,7 @@
     <file>icons/card-visibility.svg</file>
     <file>icons/hourly-sunrise.svg</file>
     <file>icons/hourly-sunset.svg</file>
+    <file>icons/alert-dismiss.svg</file>
     <file>icons/card-rain.svg</file>
     <file>moon/moon.jpg</file>
   </gresource>
