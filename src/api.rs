@@ -614,17 +614,6 @@ pub fn fmt_weekday(s: &str) -> Option<String> {
         .map(|d| format!("{}", d.format("%a")))
 }
 
-/// "2026-12-04T09:12" or "2026-12-04" → "Dec 4"
-pub fn fmt_date_short(s: &str) -> String {
-    if let Some(dt) = parse_naive(s) {
-        return format!("{}", dt.format("%b %-d"));
-    }
-    match chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        Ok(d) => format!("{}", d.format("%b %-d")),
-        Err(_) => s.to_string(),
-    }
-}
-
 /// ISO local timestamp → minutes since epoch, for cross-day comparisons.
 pub fn iso_minutes(s: &str) -> Option<i64> {
     let dt = parse_naive(s)?;

@@ -2856,14 +2856,25 @@ impl WeatherWindow {
                 .build(),
         );
         moon_info.append(&vis_row);
-        moon_info.append(
+        let full_label = mi.full_label();
+        let name_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        name_row.set_margin_top(2);
+        name_row.append(
             &gtk::Label::builder()
-                .label(&format!("Full moon {}", mi.full_date))
+                .label(mi.name)
                 .css_classes(["card-secondary"])
                 .xalign(0.0)
-                .margin_top(2)
+                .hexpand(true)
                 .build(),
         );
+        name_row.append(
+            &gtk::Label::builder()
+                .label(&full_label)
+                .css_classes(["card-secondary"])
+                .xalign(1.0)
+                .build(),
+        );
+        moon_info.append(&name_row);
         moon_body.append(&moon_info);
         add_card(&flow, &card_widget(moon_title, &moon_body), CardKind::Moon, &open_card);
 
@@ -2936,6 +2947,30 @@ pub(crate) fn lit_path(cr: &gtk::cairo::Context, r: f64, e: f64) {
     cr.arc(0.0, 0.0, r, -HP, HP); // right (lit) half
     for i in 1..=32i32 {
         let t = HP - (i as f64) * std::f64::consts::PI / 32.0;
+        cr.line_to(e * t.cos(), r * t.sin());
+    }
+    cr.close_path();
+}
+
+/// Path of the moon's dark region — the same terminator, seen from the other
+/// side: the unlit half-circle plus the elliptical boundary back through
+/// (e, 0). Together with `lit_path` it tiles the disc for every phase, which
+/// is why the shadow is drawn from this path rather than by subtracting lit
+/// shapes from the disc: a gibbous moon's night side is a narrow lune, and
+/// boolean arithmetic on nested lit paths loses it entirely.
+pub(crate) fn dark_path(cr: &gtk::cairo::Context, r: f64, e: f64) {
+    cr.new_path();
+    dark_subpath(cr, r, e);
+}
+
+/// `dark_path` without the `new_path`, so two of them can be laid down as one
+/// path — even-odd then fills exactly the strip between the two terminators.
+fn dark_subpath(cr: &gtk::cairo::Context, r: f64, e: f64) {
+    const TAU: f64 = std::f64::consts::TAU;
+    const HP: f64 = std::f64::consts::FRAC_PI_2;
+    cr.arc(0.0, 0.0, r, HP, TAU - HP); // left (dark) half
+    for i in 1..=32i32 {
+        let t = -HP + (i as f64) * std::f64::consts::PI / 32.0;
         cr.line_to(e * t.cos(), r * t.sin());
     }
     cr.close_path();
@@ -3297,15 +3332,18 @@ fn moon_disc_widget(
 }
 
 /// Paint the moon's night side in the disc-centred coordinate system the
-/// caller has already rotated and mirrored: the disc minus the lit region,
-/// laid down in three passes so the shadow crosses the terminator as a
-/// fade rather than a hard cut. `tone` is the colour of the shadow itself
-/// and `veil` how strongly it sits on the texture: the sky wants a full
-/// opaque veil of earthshine (the real night side glows faintly with
-/// light bounced off the Earth, and no star may shine through the moon),
-/// while the card floats on glass and only needs a translucent slate
-/// veil — the moon keeps its face, the dark side just dims towards
-/// midnight blue instead of turning black.
+/// caller has already rotated. One fill of `dark_path` carries the shadow at
+/// the veil's full strength and is bounded by the true terminator; three
+/// disjoint strips of `dark_path` pairs then step a penumbra across that line
+/// into the lit side, each strip carrying its own alpha. The strips have to be
+/// disjoint: cairo composites every fill, so overlapping copies of the same
+/// region would multiply to `1 - (1 - veil/n)^n` and never reach the veil at
+/// all — a night side that leaks stars. `tone` is the colour of the shadow
+/// itself and `veil` how strongly it sits on the texture: the sky wants a full
+/// opaque veil of earthshine (the real night side glows faintly with light
+/// bounced off the Earth, and no star may shine through the moon), while the
+/// card floats on glass and only needs a translucent slate veil — the moon
+/// keeps its face, the dark side just dims towards midnight blue.
 pub(crate) fn shade_night_side(
     cr: &gtk::cairo::Context,
     r: f64,
@@ -3314,14 +3352,26 @@ pub(crate) fn shade_night_side(
     veil: f64,
 ) {
     const TAU: f64 = std::f64::consts::TAU;
-    let soft = (r * 0.10).max(1.0);
+    let soft = (r * 0.085).max(1.0);
+    let edge = |e: f64| e.clamp(-r * 0.999, r * 0.999);
+    let _ = cr.save();
+    cr.arc(0.0, 0.0, r, 0.0, TAU);
+    cr.clip();
+    dark_path(cr, r, edge(e));
+    cr.set_source_rgba(tone.0, tone.1, tone.2, veil);
+    let _ = cr.fill();
     cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
-    for (off, a) in [(0.0f64, 0.96f64), (soft, 0.30), (2.0 * soft, 0.14)] {
-        lit_path(cr, r, (e + off).min(r * 0.999));
-        cr.arc(0.0, 0.0, r, 0.0, TAU);
-        cr.set_source_rgba(tone.0, tone.1, tone.2, (a * veil).min(1.0));
+    for (step, a) in [(0.0, 0.50), (1.0, 0.24), (2.0, 0.10)] {
+        let (lo, hi) = (edge(e + soft * step), edge(e + soft * (step + 1.0)));
+        if hi <= lo {
+            continue;
+        }
+        dark_subpath(cr, r, hi);
+        dark_subpath(cr, r, lo);
+        cr.set_source_rgba(tone.0, tone.1, tone.2, veil * a);
         let _ = cr.fill();
     }
+    let _ = cr.restore();
 }
 
 /// Everything derived from the lunar data, shared by card and dialog.
@@ -3333,7 +3383,8 @@ struct MoonInfo {
     sub: String,
     phase: f64,
     illum: i64,
-    full_date: String,
+    name: &'static str,
+    full_in: i64,
     next_rise: Option<(String, i64)>,
     next_set: Option<(String, i64)>,
 }
@@ -3499,16 +3550,14 @@ fn moon_info(fc: &Forecast) -> MoonInfo {
     // (0/1 = new, 0.25 = first quarter, 0.5 = full, >0.5 = waning).
     let phase = moon_phase_of(fc);
     let illum = (0.5 * (1.0 - (std::f64::consts::TAU * phase).cos()) * 100.0).round() as i64;
-    // next full moon: the daily phase entry closest to 0.5
-    let full_date = fc
-        .daily
-        .moon_phase
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| fc.daily.time.get(*i).is_some())
-        .min_by(|(_, a), (_, b)| (*a - 0.5).abs().partial_cmp(&(*b - 0.5).abs()).unwrap())
-        .map(|(i, _)| api::fmt_date_short(&fc.daily.time[i]))
-        .unwrap_or_default();
+    // The next full moon, counted from the phase rather than searched for in
+    // the daily table: the table is sixteen days long and a waning gibbous's
+    // full moon is three weeks out, so asking it for the entry nearest 0.5
+    // found whichever end of the table the phase had just left and named
+    // *today* as the full moon. Counted in days because the phase advances
+    // uniformly while the moon's real rate varies by seven per cent — the
+    // count is sound, the boundary date is a coin toss.
+    let full_in = days_to_full(phase);
     MoonInfo {
         title,
         event: event.cloned(),
@@ -3517,9 +3566,43 @@ fn moon_info(fc: &Forecast) -> MoonInfo {
         sub,
         phase,
         illum,
-        full_date,
+        name: phase_name(phase),
+        full_in,
         next_rise,
         next_set,
+    }
+}
+
+impl MoonInfo {
+    /// "Full moon in 24 days", or tonight's moon said plainly.
+    fn full_label(&self) -> String {
+        match self.full_in {
+            0 => "Full moon tonight".to_string(),
+            1 => "Full moon tomorrow".to_string(),
+            n => format!("Full moon in {n} days"),
+        }
+    }
+}
+
+/// Days until the moon is full.
+fn days_to_full(phase: f64) -> i64 {
+    ((0.5 - phase).rem_euclid(1.0) * 29.530_588).floor() as i64
+}
+
+/// The phase's name, with the conventional one-day windows around the eight
+/// principal phases. The card needs it: a disc that reads as a gibbous next
+/// to a bare percentage leaves the number to be looked up by the eye.
+fn phase_name(phase: f64) -> &'static str {
+    const EDGE: f64 = 1.0 / 29.530_588; // a day either side of principal
+    match phase {
+        p if p < EDGE || p > 1.0 - EDGE => "New moon",
+        p if p < 0.25 - EDGE => "Waxing crescent",
+        p if p < 0.25 + EDGE => "First quarter",
+        p if p < 0.5 - EDGE => "Waxing gibbous",
+        p if p < 0.5 + EDGE => "Full moon",
+        p if p < 0.75 - EDGE => "Waning gibbous",
+        p if p < 0.75 + EDGE => "Last quarter",
+        _ => "Waning crescent",
     }
 }
 
@@ -3937,6 +4020,7 @@ fn detail_body(
             let disc = moon_disc_widget(mi.phase, 170, tex.is_some(), tex, mtilt, msun);
             disc.set_halign(gtk::Align::Center);
             body.append(&disc);
+            body.append(&info_row("Phase", mi.name));
             body.append(&info_row("Illumination", &format!("{}%", mi.illum)));
             body.append(&info_row(
                 "Position",
@@ -3948,7 +4032,7 @@ fn detail_body(
             if let Some((t, _)) = mi.next_set.as_ref() {
                 body.append(&info_row("Next moonset", &api::fmt_clock(t)));
             }
-            body.append(&info_row("Full moon", &mi.full_date));
+            body.append(&info_row("Next full moon", &mi.full_label()));
         }
         CardKind::Rain => {
             // Radar first: Apple leads the rain detail with the map, and so do we.
@@ -4085,7 +4169,7 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
 
 #[cfg(test)]
 mod tests {
-    use super::{j2000_days, moon_geometry_at, phase_at};
+    use super::{days_to_full, j2000_days, moon_geometry_at, phase_at, phase_name, shade_night_side};
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
     /// Days since the J2000 epoch (2000-01-01 12:00 UTC): civil calendar,
@@ -4164,6 +4248,75 @@ mod tests {
         // and it is up in the small hours, when the sky may show it
         let (_, _, up) = moon_geometry_at(j2000(2026, 12, 23, 15, 0), -33.87, 151.21, 0.5);
         assert!(up > 0.3, "the same moon is up at midnight: {up}");
+    }
+
+    /// The shadow has to hide exactly the fraction of the disc the moon is
+    /// not lighting — half a disc at the quarters, a narrow lune at the
+    /// gibbous phases. Counted deep enough that the penumbra's strips, which
+    /// sit at half, a quarter and a tenth of the veil, cannot inflate the
+    /// number: what is counted is the geometric night side. An even-odd
+    /// subtraction of lit shapes drew Paris's 74%-lit moon as nearly full,
+    /// and nothing here noticed, because nothing here measured the shadow.
+    #[test]
+    fn the_shadow_hides_the_side_the_moon_does() {
+        const TAU: f64 = std::f64::consts::TAU;
+        for phase in [0.12f64, 0.25, 0.4, 0.6705, 0.9, 0.99] {
+            let mut s =
+                gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 200, 200).expect("s");
+            let r = 90.0;
+            {
+                let cr = gtk::cairo::Context::new(&s).expect("context");
+                cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                cr.paint().expect("paint");
+                cr.translate(100.0, 100.0);
+                shade_night_side(&cr, r, r * (TAU * phase).cos(), (0.0, 0.0, 0.0), 1.0);
+            }
+            s.flush();
+            let data = s.data().expect("pixels");
+            let (mut dark, mut total) = (0u32, 0u32);
+            for i in 0..200 * 200 {
+                let dx = (i % 200) as f64 - 100.0;
+                let dy = (i / 200) as f64 - 100.0;
+                // the whole disc: a thin lune lives against the rim, so the
+                // sample region may not trim it
+                if dx * dx + dy * dy <= (r - 0.5) * (r - 0.5) {
+                    total += 1;
+                    if data[i * 4 + 2] < 64 {
+                        dark += 1;
+                    }
+                }
+            }
+            let got = dark as f64 / total as f64;
+            let want = (1.0 + (TAU * phase).cos()) / 2.0;
+            assert!(
+                (got - want).abs() < 0.03,
+                "phase {phase}: the shadow covered {got:.3} of the disc, \
+                 the night side is {want:.3}"
+            );
+        }
+    }
+
+    /// The card has to say what the moon is, not just how bright it is: a
+    /// gibbous disc beside a bare percentage leaves the reader to do the
+    /// astronomy. And the count to the next full moon cannot come from the
+    /// daily table, which runs out sixteen days before a waning gibbous's.
+    #[test]
+    fn the_card_names_the_phase_it_shows() {
+        assert_eq!(phase_name(0.6705), "Waning gibbous");
+        assert_eq!(phase_name(0.02), "New moon");
+        assert_eq!(phase_name(0.985), "New moon");
+        assert_eq!(phase_name(0.10), "Waxing crescent");
+        assert_eq!(phase_name(0.25), "First quarter");
+        assert_eq!(phase_name(0.40), "Waxing gibbous");
+        assert_eq!(phase_name(0.50), "Full moon");
+        assert_eq!(phase_name(0.75), "Last quarter");
+        assert_eq!(phase_name(0.90), "Waning crescent");
+        // The moon photographed for this app on 29 November 2026 was full on
+        // the 23rd of December: twenty-four days out, three weeks past the
+        // end of any forecast table.
+        assert_eq!(days_to_full(0.6705), 24, "next full moon from tonight");
+        assert_eq!(days_to_full(0.5), 0, "tonight");
+        assert_eq!(days_to_full(0.4661), 1, "tomorrow");
     }
 
     /// The daily figure is noon's phase; the card is read at night. Running
