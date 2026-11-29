@@ -168,8 +168,12 @@ prints the menu's action state, `WEATHER_TEST_SELECT=<location-id>` jumps to a
 city after a few seconds (then check `last_location` in the config),
 `WEATHER_TEST_DELETE=<row>` fires a real delete-button click on that sidebar
 row, `WEATHER_TEST_REFRESH_HOME=1` fires the home row's refresh click,
-`WEATHER_TEST_MOON_PHASE=<0..1>` renders a fixed moon, and
-`WEATHER_TEST_DUMP=1` prints widget allocations and the visible carousel page.
+`WEATHER_TEST_MOON_PHASE=<0..1>` renders a fixed moon,
+`WEATHER_TEST_MOON_DUMP=<name.ppm>` writes the moon card's disc once into the
+app's cache directory as a PPM, with the phase and the two angles that produced
+it in a `.txt` beside it — the way to see what the card paints when a screenshot
+of the window is not available, and `WEATHER_TEST_DUMP=1` prints widget
+allocations and the visible carousel page.
 
 The app remembers the page you were on: the visible city is written to
 `last_location` in the config a moment after each swipe (and at quit), and the

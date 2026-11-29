@@ -3276,38 +3276,9 @@ fn moon_disc_widget(
     da.set_halign(gtk::Align::Start);
     if raster {
         let tex = tex.unwrap();
-        let tex_w = tex.width() as f64;
-        let tex_h = tex.height() as f64;
         da.set_draw_func(move |_a, cr, w, h| {
-            const TAU: f64 = std::f64::consts::TAU;
-            let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
-            let r = (w.min(h) as f64) / 2.0 - 3.0;
-            let theta = TAU * phase;
-            // The maria hang at their own angle: north points wherever the
-            // ecliptic north points in this city's sky, never mirrored.
-            let _ = cr.save();
-            cr.translate(cx, cy);
-            cr.rotate(tilt);
-            // texture clipped to the disc
-            let _ = cr.save();
-            cr.arc(0.0, 0.0, r, 0.0, TAU);
-            let _ = cr.clip();
-            let _ = cr.save();
-            cr.scale((2.0 * r) / tex_w, (2.0 * r) / tex_h);
-            let _ = cr.set_source_surface(&tex, -tex_w / 2.0, -tex_h / 2.0);
-            let _ = cr.paint();
-            let _ = cr.restore();
-            let _ = cr.restore();
-            // The shadow turns to the sun on its own axis — the illuminated
-            // limb faces the sun whatever the maria are doing. The night
-            // side is veiled, never blacked out: the maria keep showing
-            // through like the reference moon.
-            let _ = cr.save();
-            cr.translate(cx, cy);
-            cr.rotate(sun);
-            shade_night_side(cr, r, r * theta.cos(), (0.05, 0.08, 0.16), 0.62);
-            let _ = cr.restore();
-            // no outline ring: an opaque textured disc draws its own edge
+            paint_moon_disc(cr, w as f64, h as f64, phase, tilt, sun, &tex);
+            dump_moon_disc(&tex, w as f64, h as f64, phase, tilt, sun);
         });
     } else {
         da.set_draw_func(move |_a, cr, w, h| {
@@ -3372,6 +3343,110 @@ pub(crate) fn shade_night_side(
         let _ = cr.fill();
     }
     let _ = cr.restore();
+}
+
+/// The moon card's disc, end to end: the mariae at their own angle, then the
+/// shadow at the sun's. Each pass gets a frame of its own — the CTM that was
+/// left open between these two is what flung the shadow out through the rim,
+/// because the shadow pass began by centring itself on the widget while the
+/// maria pass had already centred and rotated it, so the disc was painted
+/// twice over and the night side landed a radius up and to the right of the
+/// moon. Card and tests share this one function for the same reason: the
+/// harness that once "proved" the shadow right had copied the drawing out by
+/// hand, bugs and all.
+pub(crate) fn paint_moon_disc(
+    cr: &gtk::cairo::Context,
+    w: f64,
+    h: f64,
+    phase: f64,
+    tilt: f64,
+    sun: f64,
+    tex: &gtk::cairo::ImageSurface,
+) {
+    const TAU: f64 = std::f64::consts::TAU;
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let r = w.min(h) / 2.0 - 3.0;
+    let (tex_w, tex_h) = (tex.width() as f64, tex.height() as f64);
+    // The maria hang at their own angle: north points wherever the ecliptic
+    // north points in this city's sky, never mirrored. The clip holds against
+    // the scale, so one frame serves both.
+    let _ = cr.save();
+    cr.translate(cx, cy);
+    cr.rotate(tilt);
+    cr.arc(0.0, 0.0, r, 0.0, TAU);
+    cr.clip();
+    cr.scale((2.0 * r) / tex_w, (2.0 * r) / tex_h);
+    let _ = cr.set_source_surface(tex, -tex_w / 2.0, -tex_h / 2.0);
+    let _ = cr.paint();
+    let _ = cr.restore();
+    // The shadow turns to the sun on its own axis — the illuminated limb
+    // faces the sun whatever the maria are doing. The night side is veiled,
+    // never blacked out: the maria keep showing through like the reference
+    // moon. No outline ring: an opaque textured disc draws its own edge.
+    let _ = cr.save();
+    cr.translate(cx, cy);
+    cr.rotate(sun);
+    shade_night_side(cr, r, r * (TAU * phase).cos(), (0.05, 0.08, 0.16), 0.62);
+    let _ = cr.restore();
+}
+
+/// `WEATHER_TEST_MOON_DUMP=<name.ppm>` writes the card's disc once, painted
+/// by the same `paint_moon_disc` the widget just used, into the app's cache
+/// directory — the way to see the moon the app actually draws when a
+/// screenshot of the window is not available. The angles that produced it go
+/// alongside in a `.txt`: a disc without its numbers is a picture of an
+/// argument.
+fn dump_moon_disc(
+    tex: &gtk::cairo::ImageSurface,
+    w: f64,
+    h: f64,
+    phase: f64,
+    tilt: f64,
+    sun: f64,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let Some(requested) = std::env::var("WEATHER_TEST_MOON_DUMP").ok() else {
+        return;
+    };
+    let Some(name) = std::path::Path::new(&requested)
+        .file_name()
+        .filter(|n| n.to_string_lossy().ends_with(".ppm"))
+        .map(|n| n.to_string_lossy().to_string())
+    else {
+        return;
+    };
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let dir = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .or_else(|| std::env::var("HOME").ok().map(|home| format!("{home}/.cache")))
+        .unwrap_or_else(|| ".".to_string());
+    let (wi, hi) = (w.max(1.0) as i32, h.max(1.0) as i32);
+    let Ok(mut surface) = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, wi, hi)
+    else {
+        return;
+    };
+    {
+        let Ok(cr) = gtk::cairo::Context::new(&surface) else { return };
+        cr.set_source_rgb(0.09, 0.12, 0.17);
+        let _ = cr.paint();
+        paint_moon_disc(&cr, w, h, phase, tilt, sun, tex);
+    }
+    surface.flush();
+    let Ok(pixels) = surface.data() else { return };
+    let mut out = format!("P6\n{wi} {hi}\n255\n").into_bytes();
+    for px in pixels.chunks_exact(4) {
+        out.extend_from_slice(&[px[2], px[1], px[0]]);
+    }
+    let path = std::path::Path::new(&dir).join(name);
+    let _ = std::fs::write(&path, out);
+    let _ = std::fs::write(
+        path.with_extension("txt"),
+        format!("phase {phase}\ntilt {tilt}\nsun {sun}\nwidget {w}x{h}\n"),
+    );
 }
 
 /// Everything derived from the lunar data, shared by card and dialog.
@@ -4169,7 +4244,10 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
 
 #[cfg(test)]
 mod tests {
-    use super::{days_to_full, j2000_days, moon_geometry_at, phase_at, phase_name, shade_night_side};
+    use super::{
+        days_to_full, j2000_days, moon_geometry_at, paint_moon_disc, phase_at, phase_name,
+        shade_night_side,
+    };
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
     /// Days since the J2000 epoch (2000-01-01 12:00 UTC): civil calendar,
@@ -4317,6 +4395,92 @@ mod tests {
         assert_eq!(days_to_full(0.6705), 24, "next full moon from tonight");
         assert_eq!(days_to_full(0.5), 0, "tonight");
         assert_eq!(days_to_full(0.4661), 1, "tomorrow");
+    }
+
+    /// The card's disc, painted through the card's own paint function with a
+    /// flat grey moon for a texture: the shadow must lie on the disc, cover
+    /// the fraction of it the moon is hiding, point the way the geometry
+    /// says, and leave nothing dark beyond the rim. This is the test the last
+    /// two rounds needed. The card used to leave the maria's centred-and-
+    /// rotated frame open under the shadow pass, so the shadow centred itself
+    /// a second time and landed a radius up and to the right of the moon —
+    /// most of it outside the disc, where it read as a dark corner poking
+    /// past the rim. The harness that "verified" the drawing copied it out by
+    /// hand and inherited the bug, which is why card and tests now share
+    /// `paint_moon_disc`.
+    #[test]
+    fn the_card_paints_the_shadow_on_the_moon() {
+        // A flat mid-grey "moon": anything darker than this on screen is
+        // shadow, and anything this bright is where the sun is.
+        let tex = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 64, 64)
+            .expect("texture");
+        {
+            let cr = gtk::cairo::Context::new(&tex).expect("context");
+            cr.set_source_rgb(0.75, 0.75, 0.75);
+            cr.paint().expect("paint");
+        }
+        let paint = |phase: f64, tilt: f64, sun: f64| -> Vec<u8> {
+            let mut s = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 100, 100)
+                .expect("surface");
+            {
+                let cr = gtk::cairo::Context::new(&s).expect("context");
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.paint().expect("background");
+                paint_moon_disc(&cr, 100.0, 100.0, phase, tilt, sun, &tex);
+            }
+            s.flush();
+            let pixels = s.data().expect("pixels").to_vec();
+            pixels
+        };
+        let lum = |d: &[u8], x: usize, y: usize| -> u32 {
+            let i = (y * 100 + x) * 4;
+            (d[i] as u32 + d[i + 1] as u32 + d[i + 2] as u32) / 3
+        };
+        let (cx, cy, r) = (50.0, 50.0, 47.0);
+
+        // First quarter with the sun on +x: the left half is the night side.
+        let d = paint(0.25, 0.0, 0.0);
+        assert!(lum(&d, 14, 50) < 120, "the night side is dark");
+        assert!(lum(&d, 86, 50) > 170, "the sunlit side stays bright");
+
+        // Tonight over Paris: maria at -58 deg, sun at -238 deg.
+        let (phase, tilt, sun) = (0.6705, -58.0f64.to_radians(), -238.0f64.to_radians());
+        let d = paint(phase, tilt, sun);
+        let (mut dark, mut total, mut sx, mut sy) = (0u32, 0u32, 0.0f64, 0.0f64);
+        let mut spill = 0u32;
+        for y in 0..100usize {
+            for x in 0..100usize {
+                let dx = x as f64 - cx;
+                let dy = y as f64 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= r - 1.0 {
+                    total += 1;
+                    if lum(&d, x, y) < 120 {
+                        dark += 1;
+                        sx += dx;
+                        sy += dy;
+                    }
+                } else if dist > r + 1.0 && lum(&d, x, y) < 120 {
+                    spill += 1;
+                }
+            }
+        }
+        let area = dark as f64 / total as f64;
+        let want = (1.0 + (TAU * phase).cos()) / 2.0;
+        assert!(
+            (area - want).abs() < 0.03,
+            "phase {phase}: {area:.3} of the disc in shadow, the night side is {want:.3}"
+        );
+        assert_eq!(spill, 0, "nothing dark may lie beyond the moon's rim");
+        // The night side sits opposite the sun: rotate the dark side of the
+        // terminator frame into the widget and the smear must point that way.
+        let (ux, uy) = (-sun.cos(), -sun.sin());
+        let n = dark as f64;
+        let (mx, my) = (sx / n, sy / n);
+        let len = (mx * mx + my * my).sqrt();
+        assert!(len > 0.05, "the shadow is smeared over the whole disc");
+        let dot = (mx * ux + my * uy) / len;
+        assert!(dot > 0.9, "the night side points away from the sun: dot {dot:.2}");
     }
 
     /// The daily figure is noon's phase; the card is read at night. Running
