@@ -3390,12 +3390,14 @@ pub(crate) fn paint_moon_disc(
     let _ = cr.restore();
 }
 
-/// `WEATHER_TEST_MOON_DUMP=<name.ppm>` writes the card's disc once, painted
-/// by the same `paint_moon_disc` the widget just used, into the app's cache
-/// directory — the way to see the moon the app actually draws when a
-/// screenshot of the window is not available. The angles that produced it go
-/// alongside in a `.txt`: a disc without its numbers is a picture of an
-/// argument.
+/// `WEATHER_TEST_MOON_DUMP=<name.ppm>` writes the moon card's disc into the
+/// app's cache directory as a PPM, painted by the same `paint_moon_disc` the
+/// widget just used — the way to see what the card really draws when a
+/// screenshot of the window is not available. Every page of the carousel has
+/// a moon card, so the first one to paint is not the one on screen: each
+/// distinct phase-and-angle triple gets its own file (`disc-1.ppm`,
+/// `disc-2.ppm`, …) with the numbers that produced it in a `.txt` beside it.
+/// A disc without its numbers is a picture of an argument.
 fn dump_moon_disc(
     tex: &gtk::cairo::ImageSurface,
     w: f64,
@@ -3404,8 +3406,8 @@ fn dump_moon_disc(
     tilt: f64,
     sun: f64,
 ) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static DONE: AtomicBool = AtomicBool::new(false);
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<(i64, i64, i64)>> = Mutex::new(Vec::new());
     let Some(requested) = std::env::var("WEATHER_TEST_MOON_DUMP").ok() else {
         return;
     };
@@ -3416,9 +3418,18 @@ fn dump_moon_disc(
     else {
         return;
     };
-    if DONE.swap(true, Ordering::SeqCst) {
-        return;
-    }
+    // One file per distinct sky, quantised so a redraw of the same moon does
+    // not fill the cache.
+    let quant = |v: f64| (v * 1e4).round() as i64;
+    let key = (quant(phase), quant(tilt), quant(sun));
+    let index = {
+        let Ok(mut seen) = SEEN.lock() else { return };
+        if seen.contains(&key) {
+            return;
+        }
+        seen.push(key);
+        seen.len() - 1
+    };
     let dir = std::env::var("XDG_CACHE_HOME")
         .ok()
         .filter(|d| !d.is_empty())
@@ -3441,7 +3452,13 @@ fn dump_moon_disc(
     for px in pixels.chunks_exact(4) {
         out.extend_from_slice(&[px[2], px[1], px[0]]);
     }
-    let path = std::path::Path::new(&dir).join(name);
+    let stem = name.trim_end_matches(".ppm");
+    let file = if index == 0 {
+        name.clone()
+    } else {
+        format!("{stem}-{index}.ppm")
+    };
+    let path = std::path::Path::new(&dir).join(file);
     let _ = std::fs::write(&path, out);
     let _ = std::fs::write(
         path.with_extension("txt"),
