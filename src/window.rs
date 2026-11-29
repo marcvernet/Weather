@@ -2232,7 +2232,7 @@ impl WeatherWindow {
                 .wrap(true)
                 .build(),
         );
-        add_card(&flow, &card_widget("Feels Like", &feels_body), CardKind::FeelsLike, &open_card);
+        add_card(&flow, &card_widget("/com/github/marcvernet/Weather/icons/card-thermometer.svg", "Feels Like", &feels_body), CardKind::FeelsLike, &open_card);
 
         // UV Index (from hourly "now", falling back to daily max)
         let uv = fc
@@ -2315,7 +2315,7 @@ impl WeatherWindow {
                 .wrap(true)
                 .build(),
         );
-        add_card(&flow, &card_widget("UV Index", &uv_body), CardKind::Uv, &open_card);
+        add_card(&flow, &card_widget("/com/github/marcvernet/Weather/icons/card-uv.svg", "UV Index", &uv_body), CardKind::Uv, &open_card);
 
         // ----- Air Quality: European AQI from the air-quality endpoint -----
         if let Some(aqi) = fc.aqi.as_ref() {
@@ -2383,7 +2383,7 @@ impl WeatherWindow {
                 }
                 add_card(
                     &flow,
-                    &card_widget("Air Quality", &aqi_body),
+                    &card_widget("/com/github/marcvernet/Weather/icons/card-air.svg", "Air Quality", &aqi_body),
                     CardKind::AirQuality,
                     &open_card,
                 );
@@ -2538,7 +2538,7 @@ impl WeatherWindow {
             let _ = cr.fill();
         });
         wind_body.append(&compass);
-        add_card(&flow, &card_widget("Wind", &wind_body), CardKind::Wind, &open_card);
+        add_card(&flow, &card_widget("/com/github/marcvernet/Weather/icons/card-wind.svg", "Wind", &wind_body), CardKind::Wind, &open_card);
 
         // Wind card (full width, with compass) moved out of the grid below.
 
@@ -2547,6 +2547,7 @@ impl WeatherWindow {
         add_card(
             &flow,
             &card(
+                "/com/github/marcvernet/Weather/icons/card-humidity.svg",
                 "Humidity",
                 &format!("{}%", current.relative_humidity_2m.round()),
                 &format!("Dew point {}°", dew.round()),
@@ -2682,7 +2683,7 @@ impl WeatherWindow {
             }
         });
         press_body.append(&gauge);
-        add_card(&flow, &card_widget("Pressure", &press_body), CardKind::Pressure, &open_card);
+        add_card(&flow, &card_widget("/com/github/marcvernet/Weather/icons/card-pressure.svg", "Pressure", &press_body), CardKind::Pressure, &open_card);
 
         // Visibility
         let vis_m = fc.hourly.visibility.get(start).and_then(|v| *v).unwrap_or(16_000.0);
@@ -2699,7 +2700,7 @@ impl WeatherWindow {
                 if km >= 16.0 { "Perfectly clear" } else if km >= 8.0 { "Clear" } else { "Moderate" },
             )
         };
-        add_card(&flow, &card("Visibility", &vis_value, vis_note), CardKind::Visibility, &open_card);
+        add_card(&flow, &card("/com/github/marcvernet/Weather/icons/card-visibility.svg", "Visibility", &vis_value, vis_note), CardKind::Visibility, &open_card);
 
         // ----- Dew Point: absolute humidity comfort -----
         let dew = fc.current.dew_point_2m;
@@ -2707,7 +2708,7 @@ impl WeatherWindow {
         let dew_note = dew_comfort(dew_c);
         add_card(
             &flow,
-            &card("Dew Point", &format!("{}°", dew.round()), dew_note),
+            &card("/com/github/marcvernet/Weather/icons/card-dew.svg", "Dew Point", &format!("{}°", dew.round()), dew_note),
             CardKind::DewPoint,
             &open_card,
         );
@@ -2784,7 +2785,7 @@ impl WeatherWindow {
                     .build(),
             );
         }
-        add_card(&flow, &card_widget(sun_title, &sun_body), CardKind::Sun, &open_card);
+        add_card(&flow, &card_widget("/com/github/marcvernet/Weather/icons/card-sun.svg", sun_title, &sun_body), CardKind::Sun, &open_card);
 
         // ----- Moon: rendered phase disc, next rise/set, visibility state -----
         let mi = moon_info(fc);
@@ -2876,7 +2877,7 @@ impl WeatherWindow {
         );
         moon_info.append(&name_row);
         moon_body.append(&moon_info);
-        add_card(&flow, &card_widget(moon_title, &moon_body), CardKind::Moon, &open_card);
+        add_card(&flow, &card_widget("/com/github/marcvernet/Weather/icons/card-moon.svg", moon_title, &moon_body), CardKind::Moon, &open_card);
 
         // Chance of rain
         let rain_today = fc
@@ -2887,7 +2888,7 @@ impl WeatherWindow {
             .unwrap_or(0.0);
         add_card(
             &flow,
-            &card("Chance of Rain", &format!("{}%", rain_today.round()), "Today"),
+            &card("/com/github/marcvernet/Weather/icons/card-rain.svg", "Chance of Rain", &format!("{}%", rain_today.round()), "Today"),
             CardKind::Rain,
             &open_card,
         );
@@ -4205,7 +4206,7 @@ fn detail_body(
     body
 }
 
-fn card(title: &str, value: &str, secondary: &str) -> gtk::Box {
+fn card(icon: &str, title: &str, value: &str, secondary: &str) -> gtk::Box {
     let value_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(2)
@@ -4227,18 +4228,31 @@ fn card(title: &str, value: &str, secondary: &str) -> gtk::Box {
                 .build(),
         );
     }
-    card_widget(title, &value_box)
+    card_widget(icon, title, &value_box)
 }
 
-fn card_widget(title: &str, content: &impl IsA<gtk::Widget>) -> gtk::Box {
+fn card_widget(icon: &str, title: &str, content: &impl IsA<gtk::Widget>) -> gtk::Box {
     let box_ = glass_box(&["weather-card"], 6);
-    box_.append(
+    // The title with a small glyph beside it. The glyph files are white,
+    // dimmed to the same alpha the stylesheet gives the title text, so a
+    // card never ends up with a title of one weight of white and an icon
+    // of another.
+    let head = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(7)
+        .build();
+    let glyph = gtk::Image::from_resource(icon);
+    glyph.set_pixel_size(14);
+    glyph.set_opacity(0.82);
+    head.append(&glyph);
+    head.append(
         &gtk::Label::builder()
             .label(title)
             .css_classes(["card-title"])
             .xalign(0.0)
             .build(),
     );
+    box_.append(&head);
     box_.append(content);
     box_
 }

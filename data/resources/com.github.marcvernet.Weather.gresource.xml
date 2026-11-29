@@ -18,6 +18,17 @@
     <file>icons/pick-precipitation.svg</file>
     <file>icons/pick-wind.svg</file>
     <file>icons/pick-snow.svg</file>
+    <file>icons/card-thermometer.svg</file>
+    <file>icons/card-uv.svg</file>
+    <file>icons/card-air.svg</file>
+    <file>icons/card-wind.svg</file>
+    <file>icons/card-pressure.svg</file>
+    <file>icons/card-sun.svg</file>
+    <file>icons/card-moon.svg</file>
+    <file>icons/card-dew.svg</file>
+    <file>icons/card-humidity.svg</file>
+    <file>icons/card-visibility.svg</file>
+    <file>icons/card-rain.svg</file>
     <file>moon/moon.jpg</file>
   </gresource>
 </gresources>
