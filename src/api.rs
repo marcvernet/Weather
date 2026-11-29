@@ -270,7 +270,7 @@ impl Theme {
 }
 
 /// Codes that mean water is falling.
-fn wet_code(code: u16) -> bool {
+pub(crate) fn wet_code(code: u16) -> bool {
     matches!(code, 51..=67 | 71..=77 | 80..=86 | 95..=99)
 }
 

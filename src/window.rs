@@ -1518,8 +1518,20 @@ impl WeatherWindow {
                         "Precipitation"
                     }
                 };
-                let raining_now = current.precipitation >= 0.05
-                    || mp.get(base).copied().unwrap_or(0.0) >= 0.05;
+                // Is water falling in the minute we are standing in? The
+                // rows disagree often enough that the banner asks them in
+                // order rather than trusting one: real water in this minute
+                // and it may promise an end, every row dry and it may
+                // promise a start, and when the sky's own word says rain
+                // while the amounts read dry it says nothing at all — the
+                // header is already wearing that word. Getting this wrong is
+                // what once printed "Rain starting in 40 min" over an
+                // afternoon that was already raining.
+                let now = now_falling(
+                    current.precipitation,
+                    current.weather_code,
+                    mp.get(base).copied().unwrap_or(0.0),
+                );
                 let horizon = (base + 17).min(mp.len()); // ~4 h ahead
                 // The banner wears the condition's own icon, night or day,
                 // so it says rain or snow before you read a word of it.
@@ -1535,47 +1547,54 @@ impl WeatherWindow {
                     text,
                     icon: api::icon_resource(code, day),
                 };
-                if raining_now {
-                    if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] < 0.05) {
-                        if let Some(m) = mins_at(i) {
-                            if m <= 120 {
-                                let k = kind(current.weather_code);
-                                // What is ending is what is falling now, so
-                                // the banner wears today's sky, not the dry
-                                // slot that ends it.
-                                alert = Some(due(
-                                    i,
-                                    k,
-                                    AlertPhase::Ending,
-                                    format!("{} ending in {}", k, in_text(m)),
-                                    current.weather_code,
-                                ));
+                match now {
+                    Now::Stopping => {
+                        if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] < 0.05) {
+                            if let Some(m) = mins_at(i) {
+                                if m <= 120 {
+                                    let k = kind(current.weather_code);
+                                    // What is ending is what is falling now,
+                                    // so the banner wears today's sky, not
+                                    // the dry slot that ends it.
+                                    alert = Some(due(
+                                        i,
+                                        k,
+                                        AlertPhase::Ending,
+                                        format!("{} ending in {}", k, in_text(m)),
+                                        current.weather_code,
+                                    ));
+                                }
                             }
                         }
                     }
-                } else if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] >= 0.1) {
-                    let code = *mc.get(i).unwrap_or(&61);
-                    let k = kind(code);
-                    match mins_at(i) {
-                        // Two hours or less: a countdown. Further: a whole
-                        // hour's forecast, which the banner still keeps the
-                        // date of — and sharpens as it gets closer.
-                        Some(m) if m <= 120 => alert = Some(due(
-                            i,
-                            k,
-                            AlertPhase::Starting,
-                            format!("{} starting in {}", k, in_text(m)),
-                            code,
-                        )),
-                        Some(_) => alert = Some(due(
-                            i,
-                            k,
-                            AlertPhase::Around,
-                            format!("{} around {}", k, api::fmt_clock(&mt[i])),
-                            code,
-                        )),
-                        None => {}
+                    Now::Dry => {
+                        if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] >= 0.1) {
+                            let code = *mc.get(i).unwrap_or(&61);
+                            let k = kind(code);
+                            match mins_at(i) {
+                                // Two hours or less: a countdown. Further: a
+                                // whole hour's forecast, which the banner
+                                // still keeps the date of — and sharpens as
+                                // it gets closer.
+                                Some(m) if m <= 120 => alert = Some(due(
+                                    i,
+                                    k,
+                                    AlertPhase::Starting,
+                                    format!("{} starting in {}", k, in_text(m)),
+                                    code,
+                                )),
+                                Some(_) => alert = Some(due(
+                                    i,
+                                    k,
+                                    AlertPhase::Around,
+                                    format!("{} around {}", k, api::fmt_clock(&mt[i])),
+                                    code,
+                                )),
+                                None => {}
+                            }
+                        }
                     }
+                    Now::Undecided => {}
                 }
             }
             let wintry = matches!(current.weather_code, 71..=77 | 85 | 86)
@@ -3096,6 +3115,32 @@ fn in_text(m: i64) -> String {
     }
 }
 
+/// What the rows say about the minute we are standing in, in the order they
+/// are trusted. `mm_now` is the current row's rate, `code_now` its word for
+/// the sky, and `mm_slot` the 15-minute series' mean for the interval under
+/// our feet — the finest voice the model has.
+enum Now {
+    /// water in this minute: an end can be promised
+    Stopping,
+    /// every row dry: a start can be promised
+    Dry,
+    /// the sky's word says rain while the amounts say not yet
+    Undecided,
+}
+
+fn now_falling(mm_now: f64, code_now: u16, mm_slot: f64) -> Now {
+    // The model will call the minute "Light rain" with a dry gauge, and fill
+    // a wet hour with slots that read dry; either way the amounts come first,
+    // and the word for the sky only ever stops the banner talking.
+    if mm_now >= 0.05 || mm_slot >= 0.05 {
+        Now::Stopping
+    } else if api::wet_code(code_now) {
+        Now::Undecided
+    } else {
+        Now::Dry
+    }
+}
+
 /// What the banner says about an event `mins` away, or `None` once the minute
 /// is spent: a promise the day has already had is not news, and an alert that
 /// goes on making it misrepresents the sky. Eight minutes of grace first,
@@ -4518,7 +4563,8 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
 mod tests {
     use super::{
         alert_banner, alert_meta, alert_text, days_to_full, j2000_days, moon_geometry_at,
-        paint_moon_disc, phase_at, phase_name, shade_night_side, Alert, AlertPhase,
+        now_falling, paint_moon_disc, phase_at, phase_name, shade_night_side, Alert, AlertPhase,
+        Now,
     };
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -4568,6 +4614,28 @@ mod tests {
             .unwrap()
             .emit_clicked();
         assert!(!bar.is_visible(), "the cross puts the banner away");
+    }
+
+    /// Which way the banner is allowed to look. The rows disagree about the
+    /// minute we are standing in often enough that the word for the sky, on
+    /// its own, settles nothing.
+    #[test]
+    fn the_banner_asks_whether_it_is_already_falling() {
+        // Dry by every row: free to promise a start.
+        assert!(matches!(now_falling(0.0, 0, 0.0), Now::Dry));
+        assert!(matches!(now_falling(0.04, 3, 0.0), Now::Dry));
+        // Water, by the gauge or by the interval under our feet: an end.
+        assert!(matches!(now_falling(0.6, 61, 0.0), Now::Stopping));
+        assert!(matches!(now_falling(0.0, 0, 0.2), Now::Stopping));
+        // The model's word for rain over a dry minute: the afternoon that
+        // used to be promised a start it had already had. No promise now.
+        assert!(matches!(now_falling(0.0, 63, 0.0), Now::Undecided));
+        assert!(matches!(now_falling(0.0, 95, 0.0), Now::Undecided));
+        assert!(matches!(now_falling(0.0, 86, 0.0), Now::Undecided));
+        // Cloud, fog and mist are not water falling.
+        assert!(matches!(now_falling(0.0, 3, 0.0), Now::Dry));
+        assert!(matches!(now_falling(0.0, 45, 0.0), Now::Dry));
+        assert!(matches!(now_falling(0.0, 48, 0.0), Now::Dry));
     }
 
     /// The alert counts down, says the thing is happening, then stops saying
