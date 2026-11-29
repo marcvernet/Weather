@@ -1,31 +1,127 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<!-- The app icon: a sun behind a cloud. A blue field graded from top to
+     bottom, the sun as a disc, and the cloud lit by the sun — lit through its
+     body where the two overlap, lit along its top edge by the sun above it and
+     along its underside by the field below it.
+
+     How it is put together:
+
+     * Gradients are in user space, so a lobe is graded with the whole cloud
+       and not with itself. Graded per shape, a lobe reads as a bubble.
+     * The sun's outline is a disc offset to the lower right, drawn under the
+       sun itself: the light is above and to the left of it, so only its shade
+       side shows.
+     * The cloud is a union of circles over a base, and it is painted plain.
+       Stroking each shape would draw its edge through its neighbours; the
+       shading where it meets the field is left to the cast shadow. The lit
+       edge is a mask — the cloud in white, the cloud shrunk in black and
+       blurred so the line fades into the body, all clipped back to the cloud
+       — painted with the sun's white along its top and the field's sheen
+       along its underside.
+     * The warm light through the cloud is one more pass, clipped to the cloud,
+       so the sun shines through the part of the cloud that covers it.
+     * The cloud's four shapes are repeated in the clip, the masks and the
+       three groups, as neither a clipPath nor a mask can take a <use>. -->
+
   <defs>
-    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#0f4c8f"/>
-      <stop offset="0.6" stop-color="#2e7cc4"/>
-      <stop offset="1" stop-color="#7cc0ef"/>
+    <linearGradient id="sky" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="128">
+      <stop offset="0" stop-color="#5298fc"/>
+      <stop offset="1" stop-color="#3972d6"/>
     </linearGradient>
+    <linearGradient id="sun" gradientUnits="userSpaceOnUse" x1="0" y1="19.5" x2="0" y2="75.5">
+      <stop offset="0" stop-color="#fff012"/>
+      <stop offset="0.16" stop-color="#ffd403"/>
+      <stop offset="0.45" stop-color="#fdc907"/>
+      <stop offset="0.72" stop-color="#f7bd1a"/>
+      <stop offset="1" stop-color="#e0a12e"/>
+    </linearGradient>
+    <linearGradient id="body" gradientUnits="userSpaceOnUse" x1="0" y1="33.8" x2="0" y2="109.2">
+      <stop offset="0" stop-color="#e6f1fd"/>
+      <stop offset="0.07" stop-color="#e1eefc"/>
+      <stop offset="0.24" stop-color="#d9e8fb"/>
+      <stop offset="0.4" stop-color="#c9def9"/>
+      <stop offset="0.57" stop-color="#b6d1f5"/>
+      <stop offset="0.74" stop-color="#9fc2f1"/>
+      <stop offset="0.9" stop-color="#89b1ea"/>
+      <stop offset="1" stop-color="#82aae5"/>
+    </linearGradient>
+    <linearGradient id="rim-top" gradientUnits="userSpaceOnUse" x1="0" y1="33.8" x2="0" y2="109.2">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="0.04" stop-color="#feffff" stop-opacity="0.95"/>
+      <stop offset="0.1" stop-color="#f4faff" stop-opacity="0.4"/>
+      <stop offset="0.2" stop-color="#e2eeff" stop-opacity="0.1"/>
+      <stop offset="0.35" stop-color="#dcebff" stop-opacity="0"/>
+    </linearGradient>
+    <!-- The light the field throws back up into the cloud: a cool sheen in the
+         last breath of its underside. -->
+    <linearGradient id="rim-bottom" gradientUnits="userSpaceOnUse" x1="0" y1="107" x2="0" y2="109.3">
+      <stop offset="0" stop-color="#8fbfff" stop-opacity="0"/>
+      <stop offset="0.45" stop-color="#93c4ff" stop-opacity="0.55"/>
+      <stop offset="0.8" stop-color="#ace2fd" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#b8eafe" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="94.8" cy="47.5" r="40">
+      <stop offset="0" stop-color="#fff6d8" stop-opacity="0.95"/>
+      <stop offset="0.45" stop-color="#fff0bc" stop-opacity="0.92"/>
+      <stop offset="0.7" stop-color="#ffe49e" stop-opacity="0.8"/>
+      <stop offset="0.86" stop-color="#ffd882" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#ffd070" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="cast" x="-30%" y="-30%" width="160%" height="180%">
+      <feGaussianBlur stdDeviation="2.2"/>
+    </filter>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="0.5"/>
+    </filter>
+    <clipPath id="cloud">
+      <circle cx="49.5" cy="63.6" r="29.8"/>
+      <circle cx="83.6" cy="80.8" r="27.4"/>
+      <circle cx="26" cy="87" r="22"/>
+      <rect x="6.4" y="71.5" width="97.6" height="37.7" rx="18.8"/>
+    </clipPath>
+    <mask id="lit-edge" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
+      <g fill="#fff">
+        <circle cx="49.5" cy="63.6" r="29.8"/>
+        <circle cx="83.6" cy="80.8" r="27.4"/>
+        <circle cx="26" cy="87" r="22"/>
+        <rect x="6.4" y="71.5" width="97.6" height="37.7" rx="18.8"/>
+      </g>
+      <g fill="#000" filter="url(#soft)">
+        <circle cx="49.5" cy="63.6" r="28.5"/>
+        <circle cx="83.6" cy="80.8" r="26.1"/>
+        <circle cx="26.7" cy="87.3" r="20.4"/>
+        <rect x="7.7" y="72.8" width="95" height="35.1" rx="17.6"/>
+      </g>
+    </mask>
   </defs>
-  <rect width="128" height="128" rx="28" fill="url(#sky)"/>
-  <g stroke="#ffd75e" stroke-width="5" stroke-linecap="round">
-    <line x1="46" y1="20" x2="46" y2="28"/>
-    <line x1="46" y1="64" x2="46" y2="72"/>
-    <line x1="20" y1="46" x2="28" y2="46"/>
-    <line x1="64" y1="46" x2="72" y2="46"/>
-    <line x1="27.6" y1="27.6" x2="33.2" y2="33.2"/>
-    <line x1="58.8" y1="58.8" x2="64.4" y2="64.4"/>
-    <line x1="27.6" y1="64.4" x2="33.2" y2="58.8"/>
-    <line x1="58.8" y1="33.2" x2="64.4" y2="27.6"/>
+
+  <rect width="128" height="128" rx="26" fill="url(#sky)"/>
+
+  <!-- The sun: the shade side under the disc, offset to where the light is
+     not. -->
+  <circle cx="94.8" cy="48.5" r="28.8" fill="#c9850b"/>
+  <circle cx="95.65" cy="48.05" r="28.35" fill="#1758cd"/>
+  <circle cx="95" cy="47.5" r="28" fill="url(#sun)"/>
+
+  <!-- The cloud: its shadow on the field, a shade line where it meets the
+     field, its body, the sun through it, and the light along its edge. -->
+  <g transform="translate(-0.6 1.4)" fill="#16509f" opacity="0.30" filter="url(#cast)">
+    <circle cx="49.5" cy="63.6" r="29.8"/>
+    <circle cx="83.6" cy="80.8" r="27.4"/>
+    <circle cx="26" cy="87" r="22"/>
+    <rect x="6.4" y="71.5" width="97.6" height="37.7" rx="18.8"/>
   </g>
-  <circle cx="46" cy="46" r="16" fill="#ffd75e"/>
-  <circle cx="40.5" cy="40.5" r="10" fill="#ffe690" opacity="0.85"/>
-  <g fill="#f4f7fb">
-    <circle cx="58" cy="80" r="15"/>
-    <circle cx="82" cy="72" r="19"/>
-    <rect x="42" y="80" width="54" height="15" rx="7.5"/>
+  <g fill="url(#body)">
+    <circle cx="49.5" cy="63.6" r="29.8"/>
+    <circle cx="83.6" cy="80.8" r="27.4"/>
+    <circle cx="26" cy="87" r="22"/>
+    <rect x="6.4" y="71.5" width="97.6" height="37.7" rx="18.8"/>
   </g>
-  <g fill="#7cc4f2">
-    <path d="M60 104c-2.2 3.9-3.4 6-3.4 7.8a3.4 3.4 0 0 0 6.8 0c0-1.8-1.2-3.9-3.4-7.8Z"/>
-    <path d="M74 106c-2.2 3.9-3.4 6-3.4 7.8a3.4 3.4 0 0 0 6.8 0c0-1.8-1.2-3.9-3.4-7.8Z"/>
+  <g clip-path="url(#cloud)">
+    <circle cx="94.8" cy="47.5" r="40" fill="url(#glow)"/>
+  </g>
+  <g clip-path="url(#cloud)" mask="url(#lit-edge)">
+    <rect width="128" height="128" fill="url(#rim-top)"/>
+    <rect width="128" height="128" fill="url(#rim-bottom)"/>
   </g>
 </svg>
