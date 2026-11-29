@@ -415,7 +415,15 @@ impl FxState {
 
     fn paint(&self, cr: &gtk::cairo::Context, w: f64, h: f64) {
         if let Some(m) = &self.moon {
-            self.paint_moon(cr, w, h, m);
+            // The moon stays in the sky for now, but not in it: the disc
+            // hung in the upper right competes with the condition icon
+            // just below it, and the moon card carries the moon instead.
+            // The whole mechanism is wired and waiting — `WEATHER_MOON=1`
+            // hangs the moon again, and the moon card and dump hooks are
+            // untouched either way.
+            if std::env::var("WEATHER_MOON").is_ok() {
+                self.paint_moon(cr, w, h, m);
+            }
         }
         if matches!(self.effect, Effect::Rain | Effect::Thunder) {
             // droplets read as water with rounded ends rather than blunt ones
@@ -729,8 +737,10 @@ impl WeatherFx {
             }
         }
 
-        // Preview hook: let `WEATHER_TEST_FX=stars WEATHER_TEST_MOON_PHASE=0.5`
+        // Preview hook: let `WEATHER_MOON=1 WEATHER_TEST_FX=stars WEATHER_TEST_MOON_PHASE=0.5`
         // light the sky moon with no forecast in hand, for offline previews.
+        // (The moon needs both: the phase to hang by, and the `WEATHER_MOON`
+        // switch that `paint` puts away by default to be set.)
         if this.state.borrow().forced == Some(Effect::Stars) {
             if let Some(p) = std::env::var("WEATHER_TEST_MOON_PHASE")
                 .ok()
@@ -943,6 +953,8 @@ mod tests {
     #[test]
     fn the_moon_only_wears_the_night_sky() {
         use gtk::cairo::{Context, Format, ImageSurface};
+        // The sky's moon is put away by default — hang it for the test.
+        std::env::set_var("WEATHER_MOON", "1");
         fn moon(effect: Effect, night: bool, phase: f64) -> FxState {
             let mut s = state(effect);
             s.night = night;
