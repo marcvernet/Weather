@@ -20,14 +20,6 @@
       <stop offset="0.9" stop-color="#89b1ea"/>
       <stop offset="1" stop-color="#82aae5"/>
     </linearGradient>
-    <linearGradient id="body-dim" gradientUnits="userSpaceOnUse" x1="0" y1="33.8" x2="0" y2="109.2">
-      <stop offset="0" stop-color="#d5e1f4"/>
-      <stop offset="0.18" stop-color="#cbdaf1"/>
-      <stop offset="0.42" stop-color="#bccfee"/>
-      <stop offset="0.66" stop-color="#a8c1e6"/>
-      <stop offset="0.85" stop-color="#93b1dd"/>
-      <stop offset="1" stop-color="#86a4d4"/>
-    </linearGradient>
     <linearGradient id="rim-top" gradientUnits="userSpaceOnUse" x1="0" y1="33.8" x2="0" y2="109.2">
       <stop offset="0" stop-color="#ffffff" stop-opacity="1"/>
       <stop offset="0.04" stop-color="#feffff" stop-opacity="0.95"/>
@@ -74,19 +66,7 @@
       </g>
     </mask>
   </defs>
-  <g transform="translate(38 25) scale(0.2800) translate(-58.7 -71.5)">
-          <g fill="url(#body-dim)">
-        <circle cx="49.5" cy="63.6" r="29.8"/>
-        <circle cx="83.6" cy="80.8" r="27.4"/>
-        <circle cx="26" cy="87" r="22"/>
-        <rect x="6.4" y="71.5" width="97.6" height="37.7" rx="18.8"/>
-      </g>
-          <g clip-path="url(#cloud)" mask="url(#lit-edge)">
-        <rect width="128" height="128" fill="url(#rim-top)"/>
-        <rect width="128" height="128" fill="url(#rim-bottom-blue)"/>
-      </g>
-        </g>
-    <g transform="translate(31 33) scale(0.4000) translate(-58.7 -71.5)">
+  <g transform="translate(32 30) scale(0.4400) translate(-58.7 -71.5)">
           <g transform="translate(-0.6 1.4)" fill="#16509f" opacity="0.30" filter="url(#cast)">
         <circle cx="49.5" cy="63.6" r="29.8"/>
         <circle cx="83.6" cy="80.8" r="27.4"/>
