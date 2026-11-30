@@ -208,6 +208,7 @@ next start opens there — falling back to home if that city was removed.
 | ← / → | With the hour strip focused: one hour earlier / later |
 | Home / End | With the hour strip focused: first / last hour |
 | Ctrl+/ | List these keys in a window |
+| Esc | Close that list, or the search inside it |
 | Ctrl+Q | Quit |
 
 Every row is one entry of the `KEYS` table in `src/window.rs`: the

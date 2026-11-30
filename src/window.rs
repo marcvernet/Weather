@@ -1040,8 +1040,9 @@ impl WeatherWindow {
             });
         }
 
-        // Debug hook: open the shortcuts window and report that GTK really
-        // mapped it, which is the only way to know it is not an empty shell.
+        // Debug hook: open the shortcuts window, report that GTK really
+        // mapped it, and take it back down again the way a user would —
+        // because "it opened" meant nothing the last time this was checked.
         if std::env::var("WEATHER_TEST_SHORTCUTS").is_ok() {
             let st = self.clone();
             glib::timeout_add_local_once(std::time::Duration::from_millis(4_000), move || {
@@ -1049,15 +1050,7 @@ impl WeatherWindow {
             });
             let st = self.clone();
             glib::timeout_add_local_once(std::time::Duration::from_millis(7_000), move || {
-                if let Some(w) = st.shortcuts.borrow().as_ref() {
-                    eprintln!(
-                        "[test] shortcuts {}x{} visible={} mapped={}",
-                        w.width(),
-                        w.height(),
-                        w.is_visible(),
-                        w.is_mapped()
-                    );
-                }
+                st.test_shortcuts();
             });
         }
 
@@ -1670,6 +1663,205 @@ impl WeatherWindow {
             drop(order);
             self.select_location(&id);
         }
+    }
+
+    /// What the shortcuts window is really made of, and whether it lets
+    /// itself be put away. GTK assembles the inside of a GtkShortcutsWindow
+    /// itself, so the only way to know what is in there — and whether the
+    /// thing can still be closed — is to look and then close it.
+    fn test_shortcuts(self: &Rc<Self>) {
+        let held = self.shortcuts.borrow().clone();
+        let Some(win) = held.as_ref() else {
+            eprintln!("[test] no shortcuts window was ever built");
+            return;
+        };
+        let w: &gtk::Widget = win.upcast_ref();
+        let rows = find_widgets_in(w, &|x| x.downcast_ref::<gtk::ListBoxRow>().is_some());
+        let switches = find_widgets_in(w, &|x| x.downcast_ref::<gtk::StackSwitcher>().is_some());
+        let menus = find_widgets_in(w, &|x| x.downcast_ref::<gtk::MenuButton>().is_some());
+        let secs = find_widgets_in(w, &|x| x.downcast_ref::<gtk::ShortcutsSection>().is_some());
+        let shots = find_widgets_in(w, &|x| x.downcast_ref::<gtk::ShortcutsShortcut>().is_some());
+        eprintln!(
+            "[test] shortcuts {}x{} mapped={} sections={} rows={} shortcuts={} switchers={} menubuttons={}",
+            w.width(),
+            w.height(),
+            w.is_mapped(),
+            secs.len(),
+            rows.len(),
+            shots.len(),
+            switches.len(),
+            menus.len()
+        );
+        // Count the close requests, and let them through: answering "I
+        // handled this" to a close request is itself one way to keep a
+        // window stuck on screen, so the counter only watches.
+        let seen = Rc::new(Cell::new(0u32));
+        {
+            let seen = Rc::clone(&seen);
+            win.connect_close_request(move |_| {
+                seen.set(seen.get() + 1);
+                glib::Propagation::Proceed
+            });
+        }
+        // The selector is what used to wedge this window: a popover in the
+        // header whose rows you click, after which nothing was clickable any
+        // more. With one section GTK has nothing to put in it.
+        for m in &menus {
+            let mut chain = String::new();
+            let mut p = m.clone().upcast::<gtk::Widget>().parent();
+            while let Some(q) = p {
+                let name = q
+                    .clone()
+                    .upcast::<glib::Object>()
+                    .type_()
+                    .name()
+                    .to_string();
+                chain.push_str(&format!(" < {}", name.rsplit("::").next().unwrap_or("?")));
+                p = q.parent();
+            }
+            eprintln!(
+                "[test] selector-ish menu button: visible={} mapped={} sensitive={} can_focus={} at {}",
+                m.is_visible(),
+                m.is_mapped(),
+                m.is_sensitive(),
+                m.can_focus(),
+                chain
+            );
+        }
+        // The rows of that popover, if any, and the one row of the search
+        // list: clicking into what used to be the trap must leave the window
+        // mapped and still answer to being put away.
+        for r in &rows {
+            if let Some(row) = r.downcast_ref::<gtk::ListBoxRow>() {
+                row.activate();
+            }
+        }
+        eprintln!("[test] after clicking every row: mapped={}", w.is_mapped());
+        // Whether the controls that put this window away can be reached at
+        // all: GTK builds the cross with can-focus off, and a window whose
+        // close button no key can reach is a window you must mouse away.
+        for b in find_widgets_in(w, &|x| {
+            x.downcast_ref::<gtk::Button>()
+                .map(|b| b.action_name().is_some() || b.css_classes().iter().any(|c| c.as_str() == "close"))
+                == Some(true)
+        }) {
+            let b = b.downcast_ref::<gtk::Button>().unwrap();
+            eprintln!(
+                "[test] control action={:?} can_focus={} visible={}",
+                b.action_name(),
+                b.can_focus(),
+                b.is_visible()
+            );
+        }
+        // The window's own cross, found by the action it carries. The tree
+        // holds a second window-close-symbolic belonging to nothing, and
+        // pressing that would prove only that the picture is there.
+        let close = find_widgets_in(w, &|x| {
+            x.downcast_ref::<gtk::Button>()
+                .map(|b| b.action_name().map(|a| a.as_str() == "window.close") == Some(true))
+                == Some(true)
+        })
+        .first()
+        .and_then(|b| b.clone().downcast::<gtk::Button>().ok());
+        // Three ways of putting the window away, each on a freshly opened
+        // window and each given a moment to land: the cross a pointer
+        // presses, Escape's own binding (which ends in gtk_window_close),
+        // and reopening afterwards — a window that closes once and never
+        // comes back is only half fixed.
+        let st = self.clone();
+        let win = win.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+            match &close {
+                Some(b) => {
+                    eprintln!(
+                        "[test] cross: action={:?} can_focus={}",
+                        b.action_name(),
+                        b.can_focus()
+                    );
+                    // The press a pointer makes: that is what reaches the
+                    // button's action. activate() is a different signal and
+                    // does not get there.
+                    b.emit_clicked();
+                }
+                None => eprintln!("[test] no titlebar cross on this desktop"),
+            }
+            let (st, win) = (st.clone(), win.clone());
+            let seen2 = Rc::clone(&seen);
+            glib::timeout_add_local_once(std::time::Duration::from_millis(450), move || {
+                let w: &gtk::Widget = win.upcast_ref();
+                eprintln!(
+                    "[test] closed by the cross: mapped={} requests={}",
+                    w.is_mapped(),
+                    seen2.get()
+                );
+                st.show_shortcuts();
+                let (st, win) = (st.clone(), win.clone());
+                glib::timeout_add_local_once(std::time::Duration::from_millis(450), move || {
+                    let w: &gtk::Widget = win.upcast_ref();
+                    eprintln!(
+                        "[test] reopened: mapped={} {}x{}",
+                        w.is_mapped(),
+                        w.width(),
+                        w.height()
+                    );
+                    GtkWindowExt::close(&win);
+                    let seen3 = Rc::clone(&seen2);
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(450), move || {
+                        let w: &gtk::Widget = win.upcast_ref();
+                        eprintln!(
+                            "[test] closed by Escape's path: mapped={} requests={} main_mapped={}",
+                            w.is_mapped(),
+                            seen3.get(),
+                            st.window.is_mapped()
+                        );
+                        // And once more with the search bar up: it is the
+                        // other thing GTK keeps in that window, and a search
+                        // nobody can get out of is the same bug by another
+                        // name.
+                        st.show_shortcuts();
+                        let find = find_widgets_in(
+                            &win.clone().upcast::<gtk::Widget>(),
+                            &|x| {
+                                x.downcast_ref::<gtk::ToggleButton>()
+                                    .map(|t| {
+                                        t.child()
+                                            .and_then(|c| c.downcast::<gtk::Image>().ok())
+                                            .and_then(|i| i.icon_name())
+                                            .map(|n| n.as_str() == "edit-find-symbolic")
+                                            == Some(true)
+                                    })
+                                    == Some(true)
+                            },
+                        )
+                        .first()
+                        .and_then(|b| b.clone().downcast::<gtk::ToggleButton>().ok());
+                        let (st, win) = (st.clone(), win.clone());
+                        glib::timeout_add_local_once(std::time::Duration::from_millis(450), move || {
+                            match &find {
+                                Some(t) => t.emit_clicked(),
+                                None => eprintln!("[test] no search button in that window"),
+                            }
+                            let seen4 = Rc::clone(&seen3);
+                            glib::timeout_add_local_once(std::time::Duration::from_millis(450), move || {
+                                GtkWindowExt::close(&win);
+                                glib::timeout_add_local_once(
+                                    std::time::Duration::from_millis(450),
+                                    move || {
+                                        let w: &gtk::Widget = win.upcast_ref();
+                                        eprintln!(
+                                            "[test] closed with the search up: mapped={} requests={} main_mapped={}",
+                                            w.is_mapped(),
+                                            seen4.get(),
+                                            st.window.is_mapped()
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    });
+                });
+            });
+        });
     }
 
     /// The keys, on screen. Built once from the table that also binds them,
@@ -4145,17 +4337,43 @@ fn alert_banner(a: &Alert, said_at: &str, offset: i64, notes: &[String]) -> gtk:
 /// are bound from, which is the only arrangement in which the window cannot
 /// advertise a key the app ignores.
 fn build_shortcuts(parent: &adw::ApplicationWindow) -> gtk::ShortcutsWindow {
-    let win = gtk::ShortcutsWindow::builder().title("Keyboard Shortcuts").build();
+    let win = gtk::ShortcutsWindow::builder()
+        .title("Keyboard Shortcuts")
+        // This window is kept and reopened, so a close request must hide it
+        // rather than destroy it — said out loud instead of left to
+        // GtkWindow's default, which the reader has to look up.
+        .hide_on_close(true)
+        .build();
     win.set_transient_for(Some(parent));
     win.set_modal(false);
-    for (id, title, rows) in key_sections() {
-        // Only a name for the XML-style lookup, never a view-name: a section
-        // that names a view the window does not ask for would be left
-        // invisible, and a shortcuts window with nothing in it is a lie.
-        let section = gtk::ShortcutsSection::builder()
-            .section_name(id)
-            .title(title)
-            .build();
+    // GTK builds the header's cross with can-focus off, so Tab walked past
+    // the one control that puts this window away. It is named by GTK itself,
+    // so all that is missing is a place in the tab ring — and Escape, whose
+    // binding the window carries, is no help to anyone who cannot see it.
+    for b in find_widgets_in(win.upcast_ref(), &|x| {
+        x.downcast_ref::<gtk::Button>()
+            .map(|b| b.css_classes().iter().any(|c| c.as_str() == "close"))
+            == Some(true)
+    }) {
+        b.set_can_focus(true);
+    }
+    // One section, several groups — and the reason is a bug, not tidiness.
+    // GtkShortcutsWindow puts every section in a stack and, once that stack
+    // has more than three children (its two private search pages count
+    // towards it), grows a menu-button-and-popover section selector in the
+    // header. Picking a row in that popover left the window impossible to
+    // close: no click and no key reached it any more. With a single section
+    // GTK never builds the selector, and nothing is lost — a shortcuts
+    // window is read, not navigated, and the whole list is now on the one
+    // page that is showing. The groups still say what each block is for.
+    let section = gtk::ShortcutsSection::builder()
+        .section_name("shortcuts")
+        .title("Keyboard Shortcuts")
+        .build();
+    for (_id, title, rows) in key_sections() {
+        // No view-name on the groups either, for the same reason: GTK hides
+        // a group whose view the window does not ask for, and a shortcuts
+        // window with nothing in it is a lie.
         let group = gtk::ShortcutsGroup::builder().title(title).build();
         for k in rows {
             group.add_shortcut(
@@ -4167,9 +4385,30 @@ fn build_shortcuts(parent: &adw::ApplicationWindow) -> gtk::ShortcutsWindow {
             );
         }
         section.add_group(&group);
-        win.add_section(&section);
     }
+    win.add_section(&section);
+    // No scroller around the page, though the list is long: a ScrolledWindow
+    // negotiates a minimum height of nothing and this window is not
+    // resizable, so wrapping it gave us a 101-pixel-tall window holding 101
+    // pixels of a 648-pixel list. Unwrapped, the page asks for its natural
+    // height, which is under what even a small laptop has to give.
     win
+}
+
+/// Everything in a tree matching a test, deepest-first is good enough.
+fn find_widgets_in(root: &gtk::Widget, want: &dyn Fn(&gtk::Widget) -> bool) -> Vec<gtk::Widget> {
+    let mut out = Vec::new();
+    let mut w = Some(root.clone());
+    while let Some(cur) = w {
+        if want(&cur) {
+            out.push(cur.clone());
+        }
+        if let Some(kid) = cur.first_child() {
+            out.extend(find_widgets_in(&kid, want));
+        }
+        w = cur.next_sibling();
+    }
+    out
 }
 
 fn strip_arrow(res: &str, tip: &str) -> gtk::Button {
@@ -5630,7 +5869,9 @@ mod tests {
         shade_night_side, slide_at,
         slide_strip, slide_target, stale_text, strip_arrow, strip_key, sync_arrows, city_step,
         key_sections, Alert, AlertPhase, HourlyMode, KEYS, Now, Slide,
+        build_shortcuts, find_widgets_in,
     };
+    use adw::prelude::*;
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
     /// Building any widget needs GTK awake, which needs a display to open.
@@ -6384,6 +6625,48 @@ mod tests {
                 .any(|k| k.action == format!("win.mode::{}", m.name()).as_str()));
         }
         assert_eq!(HourlyMode::from_name("hail"), None, "no key promises a fourth face");
+    }
+
+    /// The shortcuts window is one page and nothing else: GTK grows a
+    /// popover section selector once a window has more than three sections,
+    /// and picking a row in that selector left the window impossible to
+    /// close. So the shape of the thing is a test, not a preference.
+    #[test]
+    fn the_shortcuts_are_one_page_with_nothing_to_select() {
+        if !gtk_up() {
+            return;
+        }
+        let win = build_shortcuts(&adw::ApplicationWindow::builder().build());
+        let w: &gtk::Widget = win.upcast_ref();
+        let secs = find_widgets_in(w, &|x| x.downcast_ref::<gtk::ShortcutsSection>().is_some());
+        assert_eq!(secs.len(), 1, "sections past one buy a selector that wedges the window");
+        let groups = find_widgets_in(w, &|x| x.downcast_ref::<gtk::ShortcutsGroup>().is_some());
+        assert_eq!(groups.len(), key_sections().len(), "every block of keys is a group");
+        for g in &groups {
+            // A group with a view is hidden unless the window asks for it.
+            assert_eq!(
+                g.downcast_ref::<gtk::ShortcutsGroup>().unwrap().view(),
+                None,
+                "a group with a view would be invisible to us"
+            );
+            assert!(g.is_visible(), "a group nobody can filter to must stay visible");
+        }
+        let shots = find_widgets_in(w, &|x| x.downcast_ref::<gtk::ShortcutsShortcut>().is_some());
+        assert_eq!(shots.len(), KEYS.len(), "every key is on the page");
+        // The list's own ask, measured rather than set. The window is not
+        // resizable, so what the page wants is what the screen gets, and a
+        // list taller than a laptop screen has rows nobody can ever read.
+        // (The other way to fail is too short: wrapping the page in a
+        // ScrolledWindow asks for nothing and left a 101-pixel window. That
+        // one shows up only in the window's height, which is what the live
+        // check under WEATHER_TEST_SHORTCUTS prints.)
+        let page = secs.first().unwrap();
+        let (_wmin, broad, _hmin, tall) = page.measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            (240..=900).contains(&tall),
+            "the list wants {tall} pixels: too tall for a laptop, or too short to read"
+        );
+        assert!((240..=900).contains(&broad), "the list is {broad} pixels wide");
     }
 }
 
