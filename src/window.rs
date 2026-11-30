@@ -1919,13 +1919,16 @@ impl WeatherWindow {
         on.set_can_target(false);
         strip_overlay.add_overlay(&back);
         strip_overlay.add_overlay(&on);
+        // Both arrows share one slide, so pressing the second while the first
+        // is still moving hands the strip over rather than tugging it two ways.
+        let slide: Slide = Rc::new(RefCell::new(None));
         {
-            let sc = hourly_scroll.clone();
-            back.connect_clicked(move |_| scroll_strip(&sc, -1.0));
+            let (sc, slide) = (hourly_scroll.clone(), Rc::clone(&slide));
+            back.connect_clicked(move |_| slide_strip(&sc, Rc::clone(&slide), -1.0));
         }
         {
-            let sc = hourly_scroll.clone();
-            on.connect_clicked(move |_| scroll_strip(&sc, 1.0));
+            let (sc, slide) = (hourly_scroll.clone(), Rc::clone(&slide));
+            on.connect_clicked(move |_| slide_strip(&sc, Rc::clone(&slide), 1.0));
         }
         // …and an arrow is drawn only where there is somewhere to go: at the
         // first hour the left one is simply not there, at the last the right
@@ -3391,13 +3394,77 @@ fn strip_arrow(res: &str, tip: &str) -> gtk::Button {
     b
 }
 
-/// Scroll the hour strip by most of a screenful, in the direction asked for:
-/// -1 back through the hours, +1 on towards the ones still to come.
-fn scroll_strip(scroll: &gtk::ScrolledWindow, dir: f64) {
+/// Where an arrow sends the strip: most of a screenful from where it stands
+/// — or from where it is already on its way to, if it is mid-slide, so that a
+/// second click adds another page instead of replaying the last one — clamped
+/// to the two ends so it comes to rest on the first or last hour rather than
+/// running past it.
+fn slide_target(from: f64, page: f64, upper: f64, dir: f64) -> f64 {
+    let page = page.max(1.0);
+    let room = (upper - page).max(0.0);
+    (from + page * 0.8 * dir).clamp(0.0, room)
+}
+
+/// Where the strip is `t` of the way through a slide, 0 at the start and 1 at
+/// the end. An ease-out cubic: it leaves briskly and arrives gently, which is
+/// how a flicked list behaves. Deliberately front-loaded — a slide that
+/// spends half its time crossing the first half of the distance only feels
+/// like it is taking its time.
+fn slide_at(from: f64, to: f64, t: f64) -> f64 {
+    if t <= 0.0 {
+        from
+    } else if t >= 1.0 {
+        to
+    } else {
+        from + (to - from) * (1.0 - (1.0 - t).powi(3))
+    }
+}
+
+/// A slide in flight: its timer and where it is bound for. One per strip,
+/// shared by both arrows, so the second click ends the first rather than
+/// fighting it over the adjustment.
+type Slide = Rc<RefCell<Option<(glib::SourceId, f64)>>>;
+
+/// Slide the strip a page in the direction asked for: -1 back through the
+/// hours, +1 towards the ones still to come. GTK gives a ScrolledWindow no
+/// animation of its own, so the position is stepped by the clock — sixty
+/// times a second for a fifth of a second, long enough to read as motion and
+/// short enough that nobody waits on it. A hop, or an app told not to
+/// animate, simply arrives.
+fn slide_strip(scroll: &gtk::ScrolledWindow, slide: Slide, dir: f64) {
     let a = scroll.hadjustment();
-    let page = a.page_size().max(1.0);
-    let room = (a.upper() - page).max(0.0);
-    a.set_value((a.value() + page * 0.8 * dir).clamp(0.0, room));
+    let bound = slide.borrow().as_ref().map(|(_, to)| *to);
+    let to = slide_target(
+        bound.unwrap_or_else(|| a.value()),
+        a.page_size(),
+        a.upper(),
+        dir,
+    );
+    if let Some((id, _)) = slide.borrow_mut().take() {
+        id.remove();
+    }
+    let (from, animate) = (
+        a.value(),
+        gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations()),
+    );
+    if (to - from).abs() < 1.0 || !animate {
+        a.set_value(to);
+        return;
+    }
+    let started = std::time::Instant::now();
+    let span = std::time::Duration::from_millis(200);
+    let for_timer = Rc::clone(&slide);
+    let id = glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+        let t = started.elapsed().as_secs_f64() / span.as_secs_f64();
+        a.set_value(slide_at(from, to, t));
+        if t >= 1.0 {
+            for_timer.borrow_mut().take();
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+    *slide.borrow_mut() = Some((id, to));
 }
 
 /// Which arrows have somewhere to go. An arrow that would scroll nothing is
@@ -4722,8 +4789,8 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
 mod tests {
     use super::{
         alert_banner, alert_meta, alert_text, days_to_full, j2000_days, moon_geometry_at,
-        now_falling, paint_moon_disc, phase_at, phase_name, scroll_strip, shade_night_side,
-        strip_arrow, sync_arrows, Alert, AlertPhase, Now,
+        now_falling, paint_moon_disc, phase_at, phase_name, shade_night_side, slide_at,
+        slide_strip, slide_target, strip_arrow, sync_arrows, Alert, AlertPhase, Now, Slide,
     };
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -4797,10 +4864,88 @@ mod tests {
         assert!(matches!(now_falling(0.0, 48, 0.0), Now::Dry));
     }
 
-    /// An arrow scrolls the strip by most a screenful and stops dead at
-    /// either end of it — it never runs off past the first or last hour.
+    /// Where an arrow sends the strip and how it gets there: most of a
+    /// screenful per click, never past the first or last hour, and along a
+    /// curve that leaves briskly and arrives gently.
     #[test]
-    fn the_strip_arrows_stop_at_both_ends() {
+    fn the_strip_slides_a_page_at_a_time() {
+        let close = |got: f64, want: f64| (got - want).abs() < 0.01;
+        // Most of a screenful, both ways.
+        assert!(close(slide_target(0.0, 400.0, 1200.0, 1.0), 320.0));
+        assert!(close(slide_target(800.0, 400.0, 1200.0, -1.0), 480.0));
+        // And it stops at the ends rather than running past them.
+        assert!(close(slide_target(700.0, 400.0, 1200.0, 1.0), 800.0));
+        assert!(close(slide_target(50.0, 400.0, 1200.0, -1.0), 0.0));
+        assert!(close(slide_target(0.0, 1200.0, 1200.0, 1.0), 0.0));
+        // The slide itself: it starts where it is, ends where it was sent,
+        // and does most of its travelling in the first half of its time.
+        assert_eq!(slide_at(10.0, 60.0, -0.4), 10.0);
+        assert_eq!(slide_at(10.0, 60.0, 0.0), 10.0);
+        assert_eq!(slide_at(10.0, 60.0, 1.0), 60.0);
+        assert_eq!(slide_at(10.0, 60.0, 2.0), 60.0);
+        let mid = slide_at(0.0, 100.0, 0.5);
+        assert!(mid > 75.0 && mid < 100.0, "front-loaded, got {mid}");
+        let (mut prev, mut onward) = (0.0, true);
+        for i in 1..=10 {
+            let v = slide_at(0.0, 100.0, i as f64 / 10.0);
+            onward &= v > prev;
+            prev = v;
+        }
+        assert!(onward, "a slide never goes backwards");
+    }
+
+    /// The slide really moves: the strip is found at positions between here
+    /// and there on its way, not simply at the destination. A jump is the
+    /// failure this whole feature exists to avoid, and it is the one a
+    /// broken timer would look exactly like.
+    #[test]
+    fn the_strip_really_moves_on_the_way() {
+        if !gtk_up() {
+            return;
+        }
+        use gtk::prelude::AdjustmentExt;
+        let settings = gtk::Settings::default().expect("no GTK settings");
+        settings.set_gtk_enable_animations(true); // a desktop told otherwise is not the point here
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Always)
+            .build();
+        let a = scroll.hadjustment();
+        a.set_lower(0.0);
+        a.set_upper(1200.0);
+        a.set_page_size(400.0);
+        a.set_value(0.0);
+        let seen: std::rc::Rc<std::cell::RefCell<Vec<f64>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let watch = std::rc::Rc::clone(&seen);
+        a.connect_value_changed(move |adj| watch.borrow_mut().push(adj.value()));
+
+        let slide: Slide = std::rc::Rc::new(std::cell::RefCell::new(None));
+        slide_strip(&scroll, std::rc::Rc::clone(&slide), 1.0);
+        // Pump the default context by hand — non-blocking, so a timer that
+        // never came would end the test rather than hang it.
+        let ctx = glib::MainContext::default();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < until && slide.borrow().is_some() {
+            ctx.iteration(false);
+        }
+        let v = seen.borrow();
+        assert!(v.len() > 4, "stepped, not jumped: {v:?}");
+        assert!(
+            v.windows(2).all(|w| w[1] >= w[0]),
+            "the strip never went backwards: {v:?}"
+        );
+        assert!(*v.first().unwrap() < 100.0, "it starts where it was: {v:?}");
+        assert!(
+            (v.last().unwrap() - 320.0).abs() < 1.0,
+            "and ends where it was sent: {v:?}"
+        );
+        assert!(slide.borrow().is_none(), "and the timer retires itself");
+    }
+
+    /// An arrow is shown only where there is somewhere to go in its
+    /// direction — dimmed is still in the way.
+    #[test]
+    fn the_strip_arrows_appear_only_where_there_is_to_scroll() {
         if !gtk_up() {
             return;
         }
@@ -4812,23 +4957,6 @@ mod tests {
         a.set_lower(0.0);
         a.set_upper(1200.0);
         a.set_page_size(400.0);
-        a.set_value(0.0);
-        scroll_strip(&scroll, 1.0);
-        assert!(a.value() > 300.0 && a.value() <= 800.0, "{}", a.value());
-        for _ in 0..8 {
-            scroll_strip(&scroll, 1.0);
-        }
-        assert!(
-            (a.value() - 800.0).abs() < 1.0,
-            "should rest at the end, not past it: {}",
-            a.value()
-        );
-        for _ in 0..12 {
-            scroll_strip(&scroll, -1.0);
-        }
-        assert_eq!(a.value(), 0.0, "should rest at the start, not before it");
-        // With room to go an arrow is shown; where it would scroll nothing,
-        // it is not there at all — dimmed is still in the way.
         let back = strip_arrow("/com/github/marcvernet/Weather/icons/scroll-left.svg", "back");
         let on = strip_arrow("/com/github/marcvernet/Weather/icons/scroll-right.svg", "on");
         a.set_value(400.0);
