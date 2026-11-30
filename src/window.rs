@@ -281,28 +281,28 @@ pub(crate) const KEYS: &[KeyBind] = &[
     KeyBind {
         action: "",
         accel: "Left",
-        title: "Move to the hour strip, then one hour earlier",
+        title: "Hour strip: one hour earlier",
         section: "The hour strip",
         id: "strip",
     },
     KeyBind {
         action: "",
         accel: "Right",
-        title: "One hour later",
+        title: "Hour strip: one hour later",
         section: "The hour strip",
         id: "strip",
     },
     KeyBind {
         action: "",
         accel: "Home",
-        title: "First hour",
+        title: "Hour strip: first hour",
         section: "The hour strip",
         id: "strip",
     },
     KeyBind {
         action: "",
         accel: "End",
-        title: "Last hour",
+        title: "Hour strip: last hour",
         section: "The hour strip",
         id: "strip",
     },
@@ -409,6 +409,9 @@ struct StripCtl {
     rebuild: Rc<dyn Fn()>,
     daily: Rc<dyn Fn()>,
     btns: [gtk::ToggleButton; 3],
+    scroll: gtk::ScrolledWindow,
+    slide: Slide,
+    cells: Rc<Cell<usize>>,
 }
 
 impl WeatherPage {
@@ -1038,6 +1041,84 @@ impl WeatherWindow {
                     st.carousel.position()
                 );
             });
+            // The strip's four keys, pressed the way the window's own
+            // capture-phase controller presses them, with the strip measured
+            // between each. This is the one thing no unit test can do: it
+            // needs the adjustment GTK made, not one built in a test.
+            let st = self.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(8_600), move || {
+                let geo = |st: &Rc<WeatherWindow>| -> String {
+                    match st
+                        .current_id()
+                        .and_then(|id| st.pages.borrow().get(&id).cloned())
+                        .and_then(|p| p.strip.borrow().clone())
+                    {
+                        Some(ctl) => {
+                            let a = ctl.scroll.hadjustment();
+                            format!(
+                                "value={:.0} page={:.0} upper={:.0} cells={}",
+                                a.value(),
+                                a.page_size(),
+                                a.upper(),
+                                ctl.cells.get()
+                            )
+                        }
+                        None => "no strip on this page".to_string(),
+                    }
+                };
+                let who = |st: &Rc<WeatherWindow>| -> String {
+                    GtkWindowExt::focus(&st.window)
+                        .map(|w| {
+                            w.clone()
+                                .upcast::<glib::Object>()
+                                .type_()
+                                .name()
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| "nothing".to_string())
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or("?")
+                        .to_string()
+                };
+                let steps: Vec<(&str, gtk::gdk::Key)> = vec![
+                    ("Right", gtk::gdk::Key::Right),
+                    ("Right", gtk::gdk::Key::Right),
+                    ("Right", gtk::gdk::Key::Right),
+                    ("Right", gtk::gdk::Key::Right),
+                    ("End", gtk::gdk::Key::End),
+                    ("Home", gtk::gdk::Key::Home),
+                    ("Up", gtk::gdk::Key::Up),
+                ];
+                let done = Rc::new(Cell::new(0usize));
+                let last = Rc::new(RefCell::new("start".to_string()));
+                glib::timeout_add_local(std::time::Duration::from_millis(400), move || {
+                    eprintln!(
+                        "[test] after {:>5}: {} focus={}",
+                        *last.borrow(),
+                        geo(&st),
+                        who(&st)
+                    );
+                    let i = done.get();
+                    if i >= steps.len() {
+                        // And with a text cursor in hand the same keys must be
+                        // handed back: ← in the search box is a cursor.
+                        st.search_entry.grab_focus();
+                        let took = st.strip_keys(gtk::gdk::Key::Right);
+                        eprintln!(
+                            "[test] search box focused: strip took the key={} focus={}",
+                            took,
+                            who(&st)
+                        );
+                        return glib::ControlFlow::Break;
+                    }
+                    let (name, key) = steps[i];
+                    let took = st.strip_keys(key);
+                    *last.borrow_mut() = format!("{}{}", name, if took { "" } else { "?" });
+                    done.set(i + 1);
+                    glib::ControlFlow::Continue
+                });
+            });
         }
 
         // Debug hook: open the shortcuts window, report that GTK really
@@ -1129,6 +1210,31 @@ impl WeatherWindow {
         search_entry: &gtk::SearchEntry,
         refresh_button: &gtk::Button,
     ) {
+        // The strip's keys, claimed at the top of the house: a capture-phase
+        // controller on the window sees a key before any widget below it
+        // does, which is the only way ← and → can be given to the strip while
+        // the focus is wherever the user last left it.
+        let strip_keys = gtk::EventControllerKey::new();
+        strip_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let st = self.clone();
+        strip_keys.connect_key_pressed(move |_, key, _code, mods| {
+            let held = gtk::gdk::ModifierType::ALT_MASK
+                | gtk::gdk::ModifierType::CONTROL_MASK
+                | gtk::gdk::ModifierType::SUPER_MASK
+                | gtk::gdk::ModifierType::META_MASK
+                | gtk::gdk::ModifierType::HYPER_MASK;
+            if mods.intersects(held) {
+                // Alt+arrow is the cities', Ctrl+something is somebody else's.
+                return glib::Propagation::Proceed;
+            }
+            if st.strip_keys(key) {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        self.window.add_controller(strip_keys);
+
         let st = self.clone();
         self.carousel.connect_page_changed(move |_carousel, position| {
             // A swipe is the user picking a city too: the keyboard follows
@@ -1862,6 +1968,44 @@ impl WeatherWindow {
                 });
             });
         });
+    }
+
+    /// ← and → walk the visible strip one hour, Home and End go to its ends
+    /// — from anywhere in the window, not only when the strip has the focus.
+    /// A weather app's arrow keys have to answer the moment they are pressed:
+    /// a strip that waits for someone to find it with Tab is a strip nobody
+    /// moves. Three things keep their hands off the keys first: a dialog on
+    /// screen, which is the top of the house and owns its own keys; a
+    /// modifier, because Alt+arrow is the cities'; and a text cursor, because
+    /// ← in the search box is a cursor and not a scroll.
+    fn strip_keys(self: &Rc<Self>, key: gtk::gdk::Key) -> bool {
+        if OPEN_DETAIL.with(|d| d.borrow().is_some()) {
+            return false;
+        }
+        // Qualified: WidgetExt has a focus() of its own, and the two
+        // cannot be told apart by name alone.
+        if let Some(who) = GtkWindowExt::focus(&self.window) {
+            let mut cur = Some(who);
+            while let Some(w) = cur {
+                if w.downcast_ref::<gtk::Entry>().is_some()
+                    || w.downcast_ref::<gtk::Text>().is_some()
+                    || w.downcast_ref::<gtk::TextView>().is_some()
+                {
+                    return false;
+                }
+                cur = w.parent();
+            }
+        }
+        let Some(id) = self.current_id() else {
+            return false;
+        };
+        let Some(page) = self.pages.borrow().get(&id).cloned() else {
+            return false;
+        };
+        let Some(ctl) = page.strip.borrow().clone() else {
+            return false;
+        };
+        strip_keys_against(&ctl.scroll, &ctl.slide, &ctl.cells, key)
     }
 
     /// The keys, on screen. Built once from the table that also binds them,
@@ -2634,43 +2778,11 @@ impl WeatherWindow {
             let (s, b2, o2) = (hourly_scroll.clone(), back.clone(), on.clone());
             a.connect_changed(move |_| sync_arrows(&s, &b2, &o2));
         }
-        // The strip answers to the keyboard as much as to the wheel. Tab
-        // brings the focus to it — a card no keyboard can reach is half a
-        // card — and then ← and → walk one hour at a time while Home and End
-        // go to the ends. The keys press the arrows' own slide, so holding a
-        // key hands over from where the strip is already heading rather than
-        // tugging it two ways.
+        // ← → Home End drive the strip from anywhere in the window (see
+        // WeatherWindow::strip_keys); all the strip has to do here is be a
+        // place the Tab key can land on, and say what it answers to.
         hourly_scroll.set_can_focus(true);
         hourly_scroll.update_property(&[gtk::accessible::Property::KeyShortcuts("Left Right Home End")]);
-        {
-            let kv = gtk::EventControllerKey::new();
-            let (sc, slide, cells) = (hourly_scroll.clone(), Rc::clone(&slide), cells_count.clone());
-            // Capture, so the strip's own arrows answer before any binding
-            // above it gets the chance to eat them.
-            kv.set_propagation_phase(gtk::PropagationPhase::Capture);
-            kv.connect_key_pressed(move |_, key, _code, _mods| {
-                let a = sc.hadjustment();
-                let cell = if cells.get() > 0 {
-                    a.upper() / cells.get() as f64
-                } else {
-                    a.page_size() * 0.5
-                };
-                let from = slide
-                    .borrow()
-                    .as_ref()
-                    .map(|(_, to)| *to)
-                    .unwrap_or_else(|| a.value());
-                match strip_key(key, from, cell, a.page_size(), a.upper()) {
-                    Some(to) => {
-                        glide(&sc, Rc::clone(&slide), to);
-                        glib::Propagation::Stop
-                    }
-                    // not the strip's key: let the window have it
-                    None => glib::Propagation::Proceed,
-                }
-            });
-            hourly_scroll.add_controller(kv);
-        }
         // No margins of its own: `inner` already keeps the page column at a
         // uniform inset, and cards that add their own drift out of line
         // with the labels above them and the detail cards below.
@@ -3049,6 +3161,9 @@ impl WeatherWindow {
                 btn_precip.clone(),
                 btn_wind.clone(),
             ],
+            scroll: hourly_scroll.clone(),
+            slide: Rc::clone(&slide),
+            cells: cells_count.clone(),
         });
         let daily_half = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -4433,6 +4548,36 @@ fn strip_arrow(res: &str, tip: &str) -> gtk::Button {
 /// second click adds another page instead of replaying the last one — clamped
 /// to the two ends so it comes to rest on the first or last hour rather than
 /// running past it.
+/// The strip's four keys, run against one page's strip: whether it took the
+/// key, and if so the arrows' own slide does the moving, so a key pressed
+/// mid-glide hands over from where the strip is heading rather than tugging
+/// it two ways.
+fn strip_keys_against(
+    scroll: &gtk::ScrolledWindow,
+    slide: &Slide,
+    cells: &Rc<Cell<usize>>,
+    key: gtk::gdk::Key,
+) -> bool {
+    let a = scroll.hadjustment();
+    let cell = if cells.get() > 0 {
+        a.upper() / cells.get() as f64
+    } else {
+        a.page_size() * 0.5
+    };
+    let from = slide
+        .borrow()
+        .as_ref()
+        .map(|(_, to)| *to)
+        .unwrap_or_else(|| a.value());
+    match strip_key(key, from, cell, a.page_size(), a.upper()) {
+        Some(to) => {
+            glide(scroll, Rc::clone(slide), to);
+            true
+        }
+        None => false,
+    }
+}
+
 fn slide_target(from: f64, page: f64, upper: f64, dir: f64) -> f64 {
     let page = page.max(1.0);
     let room = (upper - page).max(0.0);
@@ -4483,6 +4628,13 @@ fn slide_strip(scroll: &gtk::ScrolledWindow, slide: Slide, dir: f64) {
 /// the strip's business, and carries on up to the window.
 fn strip_key(key: gtk::gdk::Key, from: f64, cell: f64, page: f64, upper: f64) -> Option<f64> {
     let room = (upper - page.max(1.0)).max(0.0);
+    // Every hour already in view: there is nowhere to go, so this is not the
+    // strip's key and the window keeps it. The arrows are not drawn in that
+    // case either — swallowing a key to achieve nothing is worse than
+    // handing it to someone who could have used it.
+    if room <= 0.5 {
+        return None;
+    }
     let one = |d: f64| (from + cell * d).clamp(0.0, room);
     if key == gtk::gdk::Key::Left {
         Some(one(-1.0))
@@ -6574,8 +6726,15 @@ mod tests {
         assert_eq!(strip_key(end, 0.0, cell, page, upper), Some(1140.0));
         // a key that is not the strip's is handed back to the window
         assert_eq!(strip_key(gtk::gdk::Key::VoidSymbol, 100.0, cell, page, upper), None);
-        // hours the strip is too wide to scroll: the ends are where it stands
-        assert_eq!(strip_key(end, 0.0, cell, 1440.0, 1440.0), Some(0.0));
+        // and when every hour already fits, not one of the four is the
+        // strip's to take: it would swallow the key and move nothing
+        for k in [left, right, home, end] {
+            assert_eq!(
+                strip_key(k, 0.0, cell, 1440.0, 1440.0),
+                None,
+                "a strip with nowhere to go leaves its keys alone"
+            );
+        }
     }
 
     /// Alt and an arrow: the list is a ring, and a list you have to look at

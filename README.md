@@ -49,11 +49,12 @@ range bars, and a grid of glassy detail cards.
   the way and a promise is close enough to leave the house for, the same
   words arrive as a desktop notification — switchable off in the menu;
   being a window rather than a daemon, the app only speaks while it runs.
-- **A keyboard, and a voice** — Tab reaches the hour strip, whose arrow keys
-  step one hour at a time while Home and End go to the ends; Alt+← and Alt+→
-  walk the saved cities and Ctrl+1/2/3 turn the strip over. The hours, the
-  ten days and every control that is only a picture all say what they are to
-  assistive technology, and a focus ring shows where the keys are pointed.
+- **A keyboard, and a voice** — ← and → step the hour strip one hour at a
+  time and Home and End take it to the ends, wherever the focus happens to be;
+  Tab can land on the strip as well, and says so with a focus ring. Alt+← and
+  Alt+→ walk the saved cities, Ctrl+1/2/3 turn the strip over, and Ctrl+/
+  lists every one of these keys. The hours, the ten days and every control
+  that is only a picture all say what they are to assistive technology.
 - **Resilient by design** — every city's last good forecast is cached on
   disk, so a bad connection opens the app on the truth from an hour ago,
   honestly labelled ("Couldn't update · forecast at 3:12 PM"), instead of
@@ -205,8 +206,8 @@ next start opens there — falling back to home if that city was removed.
 | Alt+← / Alt+→ | Previous / next place (the list wraps) |
 | Ctrl+1 / 2 / 3 | Hour strip: conditions / precipitation / wind |
 | Tab | Move the focus |
-| ← / → | With the hour strip focused: one hour earlier / later |
-| Home / End | With the hour strip focused: first / last hour |
+| ← / → | Hour strip: one hour earlier / later |
+| Home / End | Hour strip: first / last hour |
 | Ctrl+/ | List these keys in a window |
 | Esc | Close that list, or the search inside it |
 | Ctrl+Q | Quit |
