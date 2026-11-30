@@ -157,11 +157,175 @@ fn glass_box(css: &[&str], spacing: i32) -> gtk::Box {
 // Per-location page
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HourlyMode {
     Conditions,
     Precipitation,
     Wind,
+}
+
+
+impl HourlyMode {
+    /// The word this face of the strip is called: the label the card wears,
+    /// the string the `win.mode` action is keyed by, and the name the
+    /// screen reader says. One word, so Ctrl+2 and the button under a mouse
+    /// are the same gesture arriving by two doors.
+    fn name(self) -> &'static str {
+        match self {
+            HourlyMode::Conditions => "conditions",
+            HourlyMode::Precipitation => "precipitation",
+            HourlyMode::Wind => "wind",
+        }
+    }
+
+    fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "conditions" => Some(HourlyMode::Conditions),
+            "precipitation" => Some(HourlyMode::Precipitation),
+            "wind" => Some(HourlyMode::Wind),
+            _ => None,
+        }
+    }
+}
+
+/// The three faces, in the order their buttons stand.
+const MODE_ORDER: [HourlyMode; 3] = [
+    HourlyMode::Conditions,
+    HourlyMode::Precipitation,
+    HourlyMode::Wind,
+];
+
+/// One key the app answers to. `action` is what to activate — empty for the
+/// keys a single widget keeps to itself, like the hour strip's arrows;
+/// `accel` is what to press; `title` is what the shortcuts window says;
+/// `section` and `id` group the rows of that window.
+///
+/// Every binding in the app comes from this table and only this table:
+/// main.rs binds the accelerators from it and the shortcuts window is built
+/// from it, so the window can no more promise a key the app ignores than the
+/// app can answer a key nobody ever told the user about.
+pub(crate) struct KeyBind {
+    pub action: &'static str,
+    pub accel: &'static str,
+    pub title: &'static str,
+    pub section: &'static str,
+    pub id: &'static str,
+}
+
+pub(crate) const KEYS: &[KeyBind] = &[
+    KeyBind {
+        action: "win.refresh",
+        accel: "<primary>r",
+        title: "Refresh the weather",
+        section: "Weather",
+        id: "weather",
+    },
+    KeyBind {
+        action: "win.locations",
+        accel: "<primary>f",
+        title: "Show or hide the saved places",
+        section: "Weather",
+        id: "weather",
+    },
+    KeyBind {
+        action: "win.prev-city",
+        accel: "<alt>Left",
+        title: "Previous place",
+        section: "Weather",
+        id: "weather",
+    },
+    KeyBind {
+        action: "win.next-city",
+        accel: "<alt>Right",
+        title: "Next place",
+        section: "Weather",
+        id: "weather",
+    },
+    KeyBind {
+        action: "win.shortcuts",
+        accel: "<primary>slash",
+        title: "Keyboard shortcuts",
+        section: "Weather",
+        id: "weather",
+    },
+    KeyBind {
+        action: "app.quit",
+        accel: "<primary>q",
+        title: "Quit",
+        section: "Weather",
+        id: "weather",
+    },
+    KeyBind {
+        action: "win.mode::conditions",
+        accel: "<primary>1",
+        title: "Hours: conditions",
+        section: "The hour strip",
+        id: "strip",
+    },
+    KeyBind {
+        action: "win.mode::precipitation",
+        accel: "<primary>2",
+        title: "Hours: precipitation",
+        section: "The hour strip",
+        id: "strip",
+    },
+    KeyBind {
+        action: "win.mode::wind",
+        accel: "<primary>3",
+        title: "Hours: wind",
+        section: "The hour strip",
+        id: "strip",
+    },
+    // These four belong to the strip widget rather than to the window, so
+    // they are listed for the reader and bound by no accelerator.
+    KeyBind {
+        action: "",
+        accel: "Left",
+        title: "Move to the hour strip, then one hour earlier",
+        section: "The hour strip",
+        id: "strip",
+    },
+    KeyBind {
+        action: "",
+        accel: "Right",
+        title: "One hour later",
+        section: "The hour strip",
+        id: "strip",
+    },
+    KeyBind {
+        action: "",
+        accel: "Home",
+        title: "First hour",
+        section: "The hour strip",
+        id: "strip",
+    },
+    KeyBind {
+        action: "",
+        accel: "End",
+        title: "Last hour",
+        section: "The hour strip",
+        id: "strip",
+    },
+];
+
+/// The sections of the shortcuts window, in the order it shows them, each
+/// with its rows — all of it derived from KEYS, which is the only list.
+pub(crate) fn key_sections() -> Vec<(&'static str, &'static str, Vec<&'static KeyBind>)> {
+    let mut out: Vec<(&'static str, &'static str, Vec<&'static KeyBind>)> = Vec::new();
+    for k in KEYS {
+        match out.iter_mut().find(|(id, _, _)| *id == k.id) {
+            Some((_, _, rows)) => rows.push(k),
+            None => out.push((k.id, k.section, vec![k])),
+        }
+    }
+    out
+}
+
+/// Name a widget for the screen reader. Not a tooltip: a tooltip is for eyes
+/// that happen to pass over the thing, this is for the person who asked the
+/// computer what it is.
+fn accessible(w: &impl IsA<gtk::Accessible>, label: &str) {
+    w.update_property(&[gtk::accessible::Property::Label(label)]);
 }
 
 /// Which detail dialog to open when a glass card is tapped.
@@ -227,6 +391,24 @@ pub struct WeatherPage {
     stale: gtk::Box,
     stale_label: gtk::Label,
     scrolled: gtk::ScrolledWindow,
+    /// What the keyboard needs from the hour strip once the page exists:
+    /// see `StripCtl`. Filled by `populate`, empty while the page is still
+    /// spinning.
+    strip: Rc<RefCell<Option<StripCtl>>>,
+    /// The ten-day list's own rebuild, per page: the ten days mirror the
+    /// strip's mode, and fifteen cities are populated as their data arrives,
+    /// so the last one to answer is not the one on screen.
+    daily_rebuild: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+}
+
+/// Everything the keyboard keys need from one page's hour strip: what they
+/// slide, what redraws it, and the three buttons whose pressed face they have
+/// to keep honest.
+#[derive(Clone)]
+struct StripCtl {
+    rebuild: Rc<dyn Fn()>,
+    daily: Rc<dyn Fn()>,
+    btns: [gtk::ToggleButton; 3],
 }
 
 impl WeatherPage {
@@ -308,6 +490,8 @@ impl WeatherPage {
             stale,
             stale_label,
             scrolled,
+            strip: Rc::new(RefCell::new(None)),
+            daily_rebuild: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -426,7 +610,16 @@ pub struct WeatherWindow {
     split: adw::OverlaySplitView,
     search_pending: Rc<RefCell<Option<glib::SourceId>>>,
     hourly_mode: Rc<RefCell<HourlyMode>>,
-    daily_rebuild: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    /// The city the keyboard last asked for. The carousel's own position is
+    /// a float caught mid-glide right after a keypress, and stepping from
+    /// that makes the second of two quick presses re-step from the first's
+    /// starting point: a key that must be pressed one at a time is a laggy
+    /// key. This is where the next Alt+arrow counts from.
+    wanted: Rc<Cell<Option<usize>>>,
+    /// The shortcuts window, built the first time it is asked for and kept:
+    /// a second Ctrl+/ raises the one already there rather than opening a
+    /// second copy of the same list.
+    shortcuts: Rc<RefCell<Option<gtk::ShortcutsWindow>>>,
 }
 
 impl WeatherWindow {
@@ -551,6 +744,9 @@ impl WeatherWindow {
             .tooltip_text("Refresh")
             .build();
 
+        accessible(&refresh_button, "Refresh the weather");
+        accessible(&locations_button, "Saved places");
+
         let menu = gio::Menu::new();
         let refresh_section = gio::Menu::new();
         refresh_section.append(Some("Refresh"), Some("win.refresh"));
@@ -565,6 +761,7 @@ impl WeatherWindow {
         alert_section.append_item(&alerts_item);
         menu.append_section(None, &alert_section);
         let about_section = gio::Menu::new();
+        about_section.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
         about_section.append(Some("About Weather"), Some("app.about"));
         about_section.append(Some("Quit"), Some("app.quit"));
         menu.append_section(None, &about_section);
@@ -621,7 +818,8 @@ impl WeatherWindow {
             search_pending: Rc::new(RefCell::new(None)),
             notified: Rc::new(RefCell::new(HashSet::new())),
             hourly_mode: Rc::new(RefCell::new(HourlyMode::Conditions)),
-            daily_rebuild: Rc::new(RefCell::new(None)),
+            wanted: Rc::new(Cell::new(None)),
+            shortcuts: Rc::new(RefCell::new(None)),
         });
 
         state.setup_actions();
@@ -768,6 +966,101 @@ impl WeatherWindow {
         });
         self.window.add_action(&alerts);
 
+        // The strip's three faces, on the keyboard. The words are the
+        // buttons' own words, so Ctrl+2 and the button under a mouse are one
+        // gesture arriving by two doors.
+        let st = self.clone();
+        let mode_action = gio::SimpleAction::new("mode", Some(&glib::VariantTy::STRING));
+        mode_action.connect_activate(move |_, value| {
+            let Some(want) = value.and_then(|v| v.str().map(|s| s.to_string())) else {
+                return;
+            };
+            if let Some(m) = HourlyMode::from_name(&want) {
+                st.set_hourly_mode(m);
+            }
+        });
+        self.window.add_action(&mode_action);
+
+        // Cities walk with Alt and an arrow, and wrap at both ends: a list
+        // you have to look at in order to leave is not a list you can leave.
+        for (name, dir) in [("prev-city", -1i64), ("next-city", 1i64)] {
+            let st = self.clone();
+            let a = gio::SimpleAction::new(name, None);
+            a.connect_activate(move |_, _| st.step_city(dir));
+            self.window.add_action(&a);
+        }
+
+        // The keys, on screen — built from the same table that binds them.
+        let st = self.clone();
+        let keys = gio::SimpleAction::new("shortcuts", None);
+        keys.connect_activate(move |_, _| st.show_shortcuts());
+        self.window.add_action(&keys);
+
+        // Debug hook: drive the keyboard's own paths from a launch. The
+        // accelerators are GTK's plumbing over these very actions, so
+        // pressing them here is what a key would do.
+        if std::env::var("WEATHER_TEST_KEYS").is_ok() {
+            let st = self.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(4_000), move || {
+                match gtk::prelude::ActionMapExt::lookup_action(&st.window, "mode") {
+                    Some(mode) => {
+                        mode.activate(Some(&"wind".to_variant()));
+                        eprintln!(
+                            "[test] win.mode::wind -> {:?}",
+                            *st.hourly_mode.borrow()
+                        );
+                        if let Some(page) = st
+                            .current_id()
+                            .and_then(|id| st.pages.borrow().get(&id).cloned())
+                        {
+                            match page.strip.borrow().as_ref() {
+                                Some(ctl) => eprintln!(
+                                    "[test] pressed buttons: {:?}",
+                                    ctl.btns.iter().map(|b| b.is_active()).collect::<Vec<_>>()
+                                ),
+                                None => eprintln!("[test] the visible page has no strip"),
+                            }
+                        }
+                    }
+                    None => eprintln!("[test] no win.mode action to press"),
+                }
+            });
+            let st = self.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(5_500), move || {
+                st.step_city(1);
+                st.step_city(1);
+                st.step_city(-1);
+            });
+            let st = self.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(7_500), move || {
+                eprintln!(
+                    "[test] city keys: two forward and one back lands on {}",
+                    st.carousel.position()
+                );
+            });
+        }
+
+        // Debug hook: open the shortcuts window and report that GTK really
+        // mapped it, which is the only way to know it is not an empty shell.
+        if std::env::var("WEATHER_TEST_SHORTCUTS").is_ok() {
+            let st = self.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(4_000), move || {
+                st.show_shortcuts();
+            });
+            let st = self.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(7_000), move || {
+                if let Some(w) = st.shortcuts.borrow().as_ref() {
+                    eprintln!(
+                        "[test] shortcuts {}x{} visible={} mapped={}",
+                        w.width(),
+                        w.height(),
+                        w.is_visible(),
+                        w.is_mapped()
+                    );
+                }
+            });
+        }
+
         // Debug hook: prove the whole notifier path from a launch, portal
         // and all.
         if std::env::var("WEATHER_TEST_NOTIFY").is_ok() {
@@ -844,7 +1137,10 @@ impl WeatherWindow {
         refresh_button: &gtk::Button,
     ) {
         let st = self.clone();
-        self.carousel.connect_page_changed(move |_carousel, _position| {
+        self.carousel.connect_page_changed(move |_carousel, position| {
+            // A swipe is the user picking a city too: the keyboard follows
+            // it rather than the page it was on before the finger moved.
+            st.wanted.set(Some(position as usize));
             st.update_title();
             st.update_saved_list();
             if let Some(id) = st.current_id() {
@@ -1140,6 +1436,9 @@ impl WeatherWindow {
 
     fn select_location(self: &Rc<Self>, id: &str) {
         if let Some(page) = self.pages.borrow().get(id) {
+            // Whatever the carousel says while it glides, this is the city
+            // now asked for, and the place the arrow keys count from.
+            self.wanted.set(self.order.borrow().iter().position(|o| o == id));
             self.carousel.scroll_to(&page.root, true);
             self.ensure_loaded(id);
         }
@@ -1167,19 +1466,18 @@ impl WeatherWindow {
     /// Debug: print widget allocations (used by the WEATHER_TEST_DUMP hook).
     pub(crate) fn test_dump(&self) {
         let w = self.window.surface().map(|s| s.width()).unwrap_or(-1);
-        let ca = self.carousel.allocation();
+        let (cw, ch) = (self.carousel.width(), self.carousel.height());
         eprintln!(
             "[test] window width {w}, carousel {}x{}, collapsed={} shows={} position={}",
-            ca.width(),
-            ca.height(),
+            cw,
+            ch,
             self.split.is_collapsed(),
             self.split.shows_sidebar(),
             self.carousel.position(),
         );
         for id in self.order.borrow().iter() {
             if let Some(page) = self.pages.borrow().get(id) {
-                let a = page.root.allocation();
-                eprintln!("[test]   page {id}: {}x{}", a.width(), a.height());
+                eprintln!("[test]   page {id}: {}x{}", page.root.width(), page.root.height());
             }
         }
     }
@@ -1336,6 +1634,60 @@ impl WeatherWindow {
         if let (Some(page), Some(fc)) = (page, fc) {
             page.set_stale(Some(&stale_text(&fc.current.time, age_min)));
         }
+    }
+
+    /// Press one of the strip's faces: the mode, its button, the cells and
+    /// the ten-day list all follow, exactly as if the button had been
+    /// clicked. A page still spinning has no strip to press yet — it is
+    /// simply born in the mode asked for when its data arrives.
+    fn set_hourly_mode(&self, mode: HourlyMode) {
+        *self.hourly_mode.borrow_mut() = mode;
+        let Some(id) = self.current_id() else { return };
+        let Some(page) = self.pages.borrow().get(&id).cloned() else {
+            return;
+        };
+        let Some(ctl) = page.strip.borrow().as_ref().cloned() else {
+            return;
+        };
+        for (b, m) in ctl.btns.iter().zip(MODE_ORDER) {
+            b.set_active(m == mode);
+        }
+        (ctl.rebuild)();
+        (ctl.daily)();
+    }
+
+    /// Alt+← / Alt+→: the neighbouring city, wrapping at the ends.
+    fn step_city(self: &Rc<Self>, dir: i64) {
+        let order = self.order.borrow().clone();
+        let here = self
+            .wanted
+            .get()
+            .filter(|i| *i < order.len())
+            .or_else(|| self.current_id().and_then(|id| order.iter().position(|o| *o == id)));
+        if let Some(i) = city_step(order.len(), here, dir) {
+            self.wanted.set(Some(i));
+            let id = order[i].clone();
+            drop(order);
+            self.select_location(&id);
+        }
+    }
+
+    /// The keys, on screen. Built once from the table that also binds them,
+    /// and kept: a second Ctrl+/ raises the window that is already there
+    /// instead of opening a second copy of the same list.
+    fn show_shortcuts(self: &Rc<Self>) {
+        // Bound before the match: a borrow taken in a match's scrutinee lives
+        // for the whole match, and the build below takes its own borrow_mut.
+        let held = self.shortcuts.borrow().clone();
+        let win = match held {
+            Some(w) => w,
+            None => {
+                let w = build_shortcuts(&self.window);
+                *self.shortcuts.borrow_mut() = Some(w.clone());
+                w
+            }
+        };
+        win.present();
     }
 
     /// Say the promise out loud when nobody is looking: the banner
@@ -1758,21 +2110,27 @@ impl WeatherWindow {
             .css_classes(["linked", "hourly-toggle"])
             .valign(gtk::Align::Center)
             .build();
-        let mode_btn = |res: &str| -> gtk::ToggleButton {
+        let mode_btn = |res: &str, word: &str, key: &str| -> gtk::ToggleButton {
             let b = gtk::ToggleButton::builder().build();
             let img = gtk::Image::from_resource(res);
             img.set_pixel_size(15);
             b.set_child(Some(&img));
-            b.set_tooltip_text(Some(&match res {
-                "/com/github/marcvernet/Weather/icons/pick-precipitation.svg" => "Precipitation",
-                "/com/github/marcvernet/Weather/icons/pick-wind.svg" => "Wind",
-                _ => "Conditions",
-            }));
+            b.set_tooltip_text(Some(word));
+            // A picture with no words on it has to be given its words twice:
+            // once to the screen reader, once as the key that presses it,
+            // since that is the key the shortcuts window promises.
+            accessible(&b, word);
+            b.update_property(&[gtk::accessible::Property::KeyShortcuts(key)]);
             b
         };
-        let btn_conditions = mode_btn("/com/github/marcvernet/Weather/icons/pick-conditions.svg");
-        let btn_precip = mode_btn("/com/github/marcvernet/Weather/icons/pick-precipitation.svg");
-        let btn_wind = mode_btn("/com/github/marcvernet/Weather/icons/pick-wind.svg");
+        let btn_conditions =
+            mode_btn("/com/github/marcvernet/Weather/icons/pick-conditions.svg", "Conditions", "<ctrl>1");
+        let btn_precip = mode_btn(
+            "/com/github/marcvernet/Weather/icons/pick-precipitation.svg",
+            "Precipitation",
+            "<ctrl>2",
+        );
+        let btn_wind = mode_btn("/com/github/marcvernet/Weather/icons/pick-wind.svg", "Wind", "<ctrl>3");
         btn_precip.set_group(Some(&btn_conditions));
         btn_wind.set_group(Some(&btn_conditions));
         match *self.hourly_mode.borrow() {
@@ -1829,6 +2187,9 @@ impl WeatherWindow {
         let note_for_rebuild = precip_note.clone();
         let title_for_rebuild = card_title.clone();
         let glyph_for_rebuild = card_glyph.clone();
+        let cells_count = Rc::new(Cell::new(0usize));
+        let cells_for_rebuild = cells_count.clone();
+        let scroll_for_rebuild = hourly_scroll.clone();
         let rebuild: Rc<dyn Fn()> = Rc::new(move || {
             while let Some(c) = box_for_rebuild.first_child() {
                 box_for_rebuild.remove(&c);
@@ -1849,7 +2210,17 @@ impl WeatherWindow {
             };
             title_for_rebuild.set_text(word);
             glyph_for_rebuild.set_resource(Some(res));
+            // What the strip is, and which of its faces is up — the words
+            // the buttons carry, said out loud to a screen reader.
+            accessible(
+                &scroll_for_rebuild,
+                &format!("Hourly forecast, {} view", mode.name()),
+            );
             let count = times.len().min(start + 24);
+            // How many cells the strip ends up holding — the hours plus the
+            // sun's own, which the keyboard has to count too if an arrow key
+            // is to move exactly one hour.
+            let mut cells = 0usize;
             for i in start..count {
                 let is_now = i == start;
                 let time_label = if is_now {
@@ -1866,6 +2237,14 @@ impl WeatherWindow {
                     .spacing(4)
                     .css_classes(classes)
                     .build();
+                // What the cell says, said in words: the icons and the
+                // numbers are for eyes, this is for the person asking the
+                // screen what this hour is.
+                let mut spoken = vec![if is_now {
+                    "Now".to_string()
+                } else {
+                    times.get(i).map(|s| api::fmt_hour(s)).unwrap_or_default()
+                }];
                 cell.append(&centered_label(&time_label, &["hourly-time"]));
                 match mode {
                     HourlyMode::Conditions => {
@@ -1885,6 +2264,11 @@ impl WeatherWindow {
                         cell.append(&centered_label(&pop_text, &["hourly-pop"]));
                         let temp = temps.get(i).copied().unwrap_or(0.0);
                         cell.append(&centered_label(&format!("{}°", temp.round()), &["hourly-temp"]));
+                        spoken.push(api::describe(*codes.get(i).unwrap_or(&0), cell_is_day).text.into());
+                        if pop_text != " " {
+                            spoken.push(format!("{} chance of rain", pop_text));
+                        }
+                        spoken.push(format!("{} degrees", temp.round()));
                     }
                     HourlyMode::Precipitation => {
                         let mm = precs.get(i).and_then(|v| *v).unwrap_or(0.0);
@@ -1915,6 +2299,14 @@ impl WeatherWindow {
                             " ".into()
                         };
                         cell.append(&centered_label(&amt, &["hourly-temp"]));
+                        if pop_text != " " {
+                            spoken.push(format!("{} chance of rain", pop_text));
+                        }
+                        spoken.push(if amt == " " {
+                            "no rain".into()
+                        } else {
+                            format!("{} millimetres", amt)
+                        });
                     }
                     HourlyMode::Wind => {
                         let deg = *wdir.get(i).unwrap_or(&0.0);
@@ -1945,9 +2337,13 @@ impl WeatherWindow {
                         let unit_s = if is_f { "mph" } else { "km/h" };
                         cell.append(&centered_label(&format!("{} {}", spd, unit_s), &["hourly-pop"]));
                         cell.append(&centered_label(api::compass(deg), &["hourly-temp"]));
+                        spoken.push(format!("wind {} {}", spd, unit_s));
+                        spoken.push(format!("from the {}", api::compass(deg)));
                     }
                 }
+                accessible(&cell, &spoken.join(", "));
                 box_for_rebuild.append(&cell);
+                cells += 1;
                 // The sun's own hours get a cell between the hours: only in
                 // the conditions strip, where a picture and a word are what
                 // a cell is made of. (The times are ISO and same-zone, so
@@ -1959,13 +2355,15 @@ impl WeatherWindow {
                             .filter(|(t, _)| t.as_str() > t0.as_str() && t.as_str() <= t1.as_str())
                         {
                             box_for_rebuild.append(&sun_event_cell(t, kind));
+                            cells += 1;
                         }
                     }
                 }
             }
+            cells_for_rebuild.set(cells);
             note_for_rebuild.set_visible(matches!(mode, HourlyMode::Precipitation));
         });
-        let daily_cell = self.daily_rebuild.clone();
+        let daily_cell = page.daily_rebuild.clone();
         let connect_mode = |btn: &gtk::ToggleButton,
                             mode: HourlyMode,
                             rebuild: Rc<dyn Fn()>,
@@ -2043,6 +2441,43 @@ impl WeatherWindow {
             a.connect_value_changed(move |_| sync_arrows(&s, &b2, &o2));
             let (s, b2, o2) = (hourly_scroll.clone(), back.clone(), on.clone());
             a.connect_changed(move |_| sync_arrows(&s, &b2, &o2));
+        }
+        // The strip answers to the keyboard as much as to the wheel. Tab
+        // brings the focus to it — a card no keyboard can reach is half a
+        // card — and then ← and → walk one hour at a time while Home and End
+        // go to the ends. The keys press the arrows' own slide, so holding a
+        // key hands over from where the strip is already heading rather than
+        // tugging it two ways.
+        hourly_scroll.set_can_focus(true);
+        hourly_scroll.update_property(&[gtk::accessible::Property::KeyShortcuts("Left Right Home End")]);
+        {
+            let kv = gtk::EventControllerKey::new();
+            let (sc, slide, cells) = (hourly_scroll.clone(), Rc::clone(&slide), cells_count.clone());
+            // Capture, so the strip's own arrows answer before any binding
+            // above it gets the chance to eat them.
+            kv.set_propagation_phase(gtk::PropagationPhase::Capture);
+            kv.connect_key_pressed(move |_, key, _code, _mods| {
+                let a = sc.hadjustment();
+                let cell = if cells.get() > 0 {
+                    a.upper() / cells.get() as f64
+                } else {
+                    a.page_size() * 0.5
+                };
+                let from = slide
+                    .borrow()
+                    .as_ref()
+                    .map(|(_, to)| *to)
+                    .unwrap_or_else(|| a.value());
+                match strip_key(key, from, cell, a.page_size(), a.upper()) {
+                    Some(to) => {
+                        glide(&sc, Rc::clone(&slide), to);
+                        glib::Propagation::Stop
+                    }
+                    // not the strip's key: let the window have it
+                    None => glib::Propagation::Proceed,
+                }
+            });
+            hourly_scroll.add_controller(kv);
         }
         // No margins of its own: `inner` already keeps the page column at a
         // uniform inset, and cards that add their own drift out of line
@@ -2200,6 +2635,13 @@ impl WeatherWindow {
                     .margin_top(5)
                     .margin_bottom(5)
                     .build();
+                // The row in words: a screen reader gets no picture, no
+                // coloured range bar, and no column layout — it gets this.
+                let mut spoken = vec![names
+                    .get(i)
+                    .map(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string()];
                 row.append(
                     &gtk::Label::builder()
                         .label(names.get(i).map(|s| s.as_str()).unwrap_or(""))
@@ -2279,6 +2721,15 @@ impl WeatherWindow {
                                 .xalign(1.0)
                                 .build(),
                         );
+                        spoken.push(api::describe(*codes.get(i).unwrap_or(&0), true).text.into());
+                        if !pop_text.is_empty() {
+                            spoken.push(format!("{} chance of rain", pop_text));
+                        }
+                        spoken.push(format!(
+                            "low {} degrees, high {}",
+                            d_min.round(),
+                            d_max.round()
+                        ));
                     }
                     HourlyMode::Precipitation => {
                         row.append(
@@ -2295,6 +2746,14 @@ impl WeatherWindow {
                         } else {
                             "—".to_string()
                         };
+                        spoken.push(if mm == 0.0 {
+                            "no rain".into()
+                        } else {
+                            mm_text.clone()
+                        });
+                        if let Some(p) = pop {
+                            spoken.push(format!("{}% chance of rain", p.round()));
+                        }
                         row.append(
                             &gtk::Label::builder()
                                 .label(&mm_text)
@@ -2374,13 +2833,31 @@ impl WeatherWindow {
                                 .xalign(1.0)
                                 .build(),
                         );
+                        spoken.push(format!(
+                            "wind {} {}",
+                            spd.round(),
+                            if is_f { "mph" } else { "km/h" }
+                        ));
+                        spoken.push(format!("from the {}", api::compass(deg)));
                     }
                 }
+                accessible(&row, &spoken.join(", "));
                 card_for_daily.append(&row);
             }
         });
-        *self.daily_rebuild.borrow_mut() = Some(Rc::clone(&daily_rebuild));
+        *page.daily_rebuild.borrow_mut() = Some(Rc::clone(&daily_rebuild));
         daily_rebuild();
+        // And now the keyboard keys can reach it: Ctrl+1/2/3 press its three
+        // faces, ← → Home End slide it.
+        *page.strip.borrow_mut() = Some(StripCtl {
+            rebuild: Rc::clone(&rebuild),
+            daily: Rc::clone(&daily_rebuild),
+            btns: [
+                btn_conditions.clone(),
+                btn_precip.clone(),
+                btn_wind.clone(),
+            ],
+        });
         let daily_half = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(4)
@@ -3626,6 +4103,7 @@ fn alert_banner(a: &Alert, said_at: &str, offset: i64, notes: &[String]) -> gtk:
         gtk::Image::from_resource("/com/github/marcvernet/Weather/icons/alert-dismiss.svg");
     cross.set_pixel_size(14);
     dismiss.set_child(Some(&cross));
+    accessible(&dismiss, "Dismiss until the next update");
     let away = bar.clone();
     dismiss.connect_clicked(move |_| away.set_visible(false));
     bar.append(&dismiss);
@@ -3662,12 +4140,49 @@ fn alert_banner(a: &Alert, said_at: &str, offset: i64, notes: &[String]) -> gtk:
 /// One of the hour strip's two arrows: the condition card's own navy chevron
 /// on a white disc, parked over the edge of the hours and faded in only while
 /// the pointer is over the card.
+
+/// The shortcuts window, built from `KEYS` — the same table the accelerators
+/// are bound from, which is the only arrangement in which the window cannot
+/// advertise a key the app ignores.
+fn build_shortcuts(parent: &adw::ApplicationWindow) -> gtk::ShortcutsWindow {
+    let win = gtk::ShortcutsWindow::builder().title("Keyboard Shortcuts").build();
+    win.set_transient_for(Some(parent));
+    win.set_modal(false);
+    for (id, title, rows) in key_sections() {
+        // Only a name for the XML-style lookup, never a view-name: a section
+        // that names a view the window does not ask for would be left
+        // invisible, and a shortcuts window with nothing in it is a lie.
+        let section = gtk::ShortcutsSection::builder()
+            .section_name(id)
+            .title(title)
+            .build();
+        let group = gtk::ShortcutsGroup::builder().title(title).build();
+        for k in rows {
+            group.add_shortcut(
+                &gtk::ShortcutsShortcut::builder()
+                    .accelerator(k.accel)
+                    .title(k.title)
+                    .shortcut_type(gtk::ShortcutType::Accelerator)
+                    .build(),
+            );
+        }
+        section.add_group(&group);
+        win.add_section(&section);
+    }
+    win
+}
+
 fn strip_arrow(res: &str, tip: &str) -> gtk::Button {
     let b = gtk::Button::builder()
         .css_classes(["strip-arrow"])
         .tooltip_text(tip)
         .valign(gtk::Align::Center)
         .build();
+    accessible(&b, tip);
+    // Out of the tab ring on purpose: the arrows are the pointer's doing, and
+    // only appear under it, so tabbing to a chevron nobody can see would lead
+    // a keyboard visitor into the dark. The strip itself takes the keys.
+    b.set_can_focus(false);
     let img = gtk::Image::from_resource(res);
     img.set_pixel_size(18);
     b.set_child(Some(&img));
@@ -3720,6 +4235,47 @@ fn slide_strip(scroll: &gtk::ScrolledWindow, slide: Slide, dir: f64) {
         a.upper(),
         dir,
     );
+    glide(scroll, slide, to);
+}
+
+/// Where a key leaves the strip: ← and → one hour, Home and End the two
+/// ends, clamped the way the arrows clamp so the strip comes to rest on an
+/// hour rather than in the empty space past it. `None` is a key that is not
+/// the strip's business, and carries on up to the window.
+fn strip_key(key: gtk::gdk::Key, from: f64, cell: f64, page: f64, upper: f64) -> Option<f64> {
+    let room = (upper - page.max(1.0)).max(0.0);
+    let one = |d: f64| (from + cell * d).clamp(0.0, room);
+    if key == gtk::gdk::Key::Left {
+        Some(one(-1.0))
+    } else if key == gtk::gdk::Key::Right {
+        Some(one(1.0))
+    } else if key == gtk::gdk::Key::Home {
+        Some(0.0)
+    } else if key == gtk::gdk::Key::End {
+        Some(room)
+    } else {
+        None
+    }
+}
+
+/// Which city Alt+an arrow lands on: one step along the saved list,
+/// wrapping at both ends, and the first city when nothing is on screen yet
+/// (or when the page that was on screen has just been deleted).
+fn city_step(len: usize, here: Option<usize>, dir: i64) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match here {
+        Some(i) if i < len => ((i as i64 + dir).rem_euclid(len as i64)) as usize,
+        _ => 0,
+    })
+}
+
+/// Carry the strip to an absolute position, easing the way the arrows do.
+/// Arrows and keyboard share this, so a key pressed mid-slide takes over
+/// from where the strip is heading instead of fighting it back to the start.
+fn glide(scroll: &gtk::ScrolledWindow, slide: Slide, to: f64) {
+    let a = scroll.hadjustment();
     if let Some((id, _)) = slide.borrow_mut().take() {
         id.remove();
     }
@@ -4575,6 +5131,7 @@ fn show_detail(
         .tooltip_text("Close")
         .build();
     close.add_css_class("flat");
+    accessible(&close, "Close");
     {
         let d = dialog.clone();
         close.connect_clicked(move |_| d.force_close());
@@ -5071,8 +5628,8 @@ mod tests {
         alert_banner, alert_meta, alert_text, days_to_full, forecast_alert, j2000_days,
         moon_geometry_at, now_falling, notify_plan, paint_moon_disc, phase_at, phase_name,
         shade_night_side, slide_at,
-        slide_strip, slide_target, stale_text, strip_arrow, sync_arrows, Alert, AlertPhase,
-        Now, Slide,
+        slide_strip, slide_target, stale_text, strip_arrow, strip_key, sync_arrows, city_step,
+        key_sections, Alert, AlertPhase, HourlyMode, KEYS, Now, Slide,
     };
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -5750,6 +6307,83 @@ mod tests {
         assert!(say(AlertPhase::Starting, Some("2026-11-29T11:00")).is_none(), "the day already had it");
         assert!(say(AlertPhase::Ending, Some("2026-11-29T14:30")).is_none(), "already clearing is not news");
         assert!(say(AlertPhase::Starting, None).is_none(), "a promise without a minute");
+    }
+
+    /// The hour strip answers to four keys and no others, and clamps to its
+    /// own ends the way the arrows do.
+    #[test]
+    fn the_strip_keys_walk_an_hour_and_reach_the_ends() {
+        let (left, right, home, end) = (
+            gtk::gdk::Key::Left,
+            gtk::gdk::Key::Right,
+            gtk::gdk::Key::Home,
+            gtk::gdk::Key::End,
+        );
+        // 24 hours at 60px in a 300px window: room is 24*60-300 = 1140.
+        let (cell, page, upper) = (60.0, 300.0, 1440.0);
+        assert_eq!(strip_key(right, 100.0, cell, page, upper), Some(160.0));
+        assert_eq!(strip_key(left, 100.0, cell, page, upper), Some(40.0));
+        assert_eq!(strip_key(left, 20.0, cell, page, upper), Some(0.0), "no past the first hour");
+        assert_eq!(
+            strip_key(right, 1120.0, cell, page, upper),
+            Some(1140.0),
+            "no past the last"
+        );
+        assert_eq!(strip_key(home, 900.0, cell, page, upper), Some(0.0));
+        assert_eq!(strip_key(end, 0.0, cell, page, upper), Some(1140.0));
+        // a key that is not the strip's is handed back to the window
+        assert_eq!(strip_key(gtk::gdk::Key::VoidSymbol, 100.0, cell, page, upper), None);
+        // hours the strip is too wide to scroll: the ends are where it stands
+        assert_eq!(strip_key(end, 0.0, cell, 1440.0, 1440.0), Some(0.0));
+    }
+
+    /// Alt and an arrow: the list is a ring, and a list you have to look at
+    /// to leave is not a list you can leave.
+    #[test]
+    fn the_city_keys_wrap_round_the_list() {
+        assert_eq!(city_step(3, Some(0), 1), Some(1));
+        assert_eq!(city_step(3, Some(2), 1), Some(0), "past the last, back to the first");
+        assert_eq!(city_step(3, Some(0), -1), Some(2), "before the first, the last");
+        assert_eq!(city_step(1, Some(0), 1), Some(0), "one city is its own neighbour");
+        // nothing to choose from: no city, no movement
+        assert_eq!(city_step(0, None, 1), None);
+        // a page whose id has gone (mid-deletion) starts again at the front
+        assert_eq!(city_step(4, Some(9), -1), Some(0));
+    }
+
+    /// One list of keys, and it is honest: every row has something to press
+    /// and something to say, every action belongs to this app, and the
+    /// shortcuts window shows each row exactly once — which is what keeps the
+    /// window from promising a key the app does not answer.
+    #[test]
+    fn the_key_list_is_the_only_key_list() {
+        let sections = key_sections();
+        let rows: usize = sections.iter().map(|(_, _, r)| r.len()).sum();
+        assert_eq!(rows, KEYS.len(), "every key has a row, none has two");
+        assert_eq!(sections.len(), 2, "the window, and the strip");
+        for (id, title, group) in &sections {
+            assert!(!id.is_empty() && !title.is_empty());
+            for k in group {
+                assert!(!k.accel.is_empty() && !k.title.is_empty(), "a row with nothing to press or say: {}", k.action);
+                assert!(
+                    k.action.is_empty() || k.action.starts_with("win.") || k.action.starts_with("app."),
+                    "action {} is neither the window's nor the app's",
+                    k.action
+                );
+                assert_eq!(k.id, *id);
+            }
+        }
+        // the keys the window advertises are the keys the app binds: the four
+        // the strip keeps to itself are the only ones with no action
+        assert_eq!(KEYS.iter().filter(|k| k.action.is_empty()).count(), 4);
+        // and the three faces of the strip are named as the buttons name them
+        for m in [HourlyMode::Conditions, HourlyMode::Precipitation, HourlyMode::Wind] {
+            assert_eq!(HourlyMode::from_name(m.name()), Some(m));
+            assert!(KEYS
+                .iter()
+                .any(|k| k.action == format!("win.mode::{}", m.name()).as_str()));
+        }
+        assert_eq!(HourlyMode::from_name("hail"), None, "no key promises a fourth face");
     }
 }
 

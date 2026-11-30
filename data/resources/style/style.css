@@ -451,3 +451,19 @@ window.weather-window headerbar menubutton > button:active {
 .stale-pill image {
   color: rgba(255, 255, 255, 0.70);
 }
+
+
+/* The hour strip takes the keyboard: Tab reaches it, arrows walk it an hour
+   at a time. A ring is the only proof of where the keys are pointed, so it
+   is drawn on the strip itself rather than left to the theme, whose dark
+   ring would vanish against the sky. */
+.hourly-scroll:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.9);
+  outline-offset: -2px;
+  border-radius: 14px;
+}
+
+.hourly-scroll:focus-visible .hourly-cell.now {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 10px;
+}

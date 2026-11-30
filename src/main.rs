@@ -25,7 +25,7 @@ fn main() -> glib::ExitCode {
         }
 
         let provider = gtk::CssProvider::new();
-        provider.load_from_data(include_str!("../data/resources/style/style.css"));
+        provider.load_from_string(include_str!("../data/resources/style/style.css"));
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::style_context_add_provider_for_display(
                 &display,
@@ -98,9 +98,14 @@ fn main() -> glib::ExitCode {
     });
 
     let gtk_app = app.clone().upcast::<gtk::Application>();
-    gtk_app.set_accels_for_action("win.refresh", &["<primary>r"]);
-    gtk_app.set_accels_for_action("win.locations", &["<primary>f"]);
-    gtk_app.set_accels_for_action("app.quit", &["<primary>q"]);
+    // Every key the app answers to is listed once, in window.rs, and the
+    // shortcuts window is built from that same list: keys cannot drift apart
+    // from what the user is told about them.
+    for k in window::KEYS {
+        if !k.action.is_empty() {
+            gtk_app.set_accels_for_action(k.action, &[k.accel]);
+        }
+    }
 
     app.run()
 }

@@ -29,6 +29,11 @@
       says so with a desktop notification - switchable off in the menu.
     </p>
     <p>
+      Weather answers to the keyboard as well as the mouse - Tab reaches the
+      hour strip, Alt and an arrow walk the cities, and Ctrl+/ lists every
+      key - and it says what each part of it is to a screen reader.
+    </p>
+    <p>
       All forecasts come from Open-Meteo. No account, no API key and no
       advertising.
     </p>

@@ -49,6 +49,11 @@ range bars, and a grid of glassy detail cards.
   the way and a promise is close enough to leave the house for, the same
   words arrive as a desktop notification — switchable off in the menu;
   being a window rather than a daemon, the app only speaks while it runs.
+- **A keyboard, and a voice** — Tab reaches the hour strip, whose arrow keys
+  step one hour at a time while Home and End go to the ends; Alt+← and Alt+→
+  walk the saved cities and Ctrl+1/2/3 turn the strip over. The hours, the
+  ten days and every control that is only a picture all say what they are to
+  assistive technology, and a focus ring shows where the keys are pointed.
 - **Resilient by design** — every city's last good forecast is cached on
   disk, so a bad connection opens the app on the truth from an hour ago,
   honestly labelled ("Couldn't update · forecast at 3:12 PM"), instead of
@@ -195,9 +200,19 @@ next start opens there — falling back to home if that city was removed.
 
 | Keys | Action |
 |------|--------|
-| Ctrl+R | Refresh current location |
-| Ctrl+F | Locations & search |
+| Ctrl+R | Refresh the current place |
+| Ctrl+F | Show or hide the saved places |
+| Alt+← / Alt+→ | Previous / next place (the list wraps) |
+| Ctrl+1 / 2 / 3 | Hour strip: conditions / precipitation / wind |
+| Tab | Move the focus |
+| ← / → | With the hour strip focused: one hour earlier / later |
+| Home / End | With the hour strip focused: first / last hour |
+| Ctrl+/ | List these keys in a window |
 | Ctrl+Q | Quit |
+
+Every row is one entry of the `KEYS` table in `src/window.rs`: the
+accelerators are bound from it and the shortcuts window is built from it, so
+this table cannot drift into promising a key the app ignores.
 
 ## Layout of the project
 
