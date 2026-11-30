@@ -15,13 +15,6 @@
       <stop offset="0.86" stop-color="#bcc4d2"/>
       <stop offset="1" stop-color="#adb5c5"/>
     </linearGradient>
-    <linearGradient id="body-whitedim" gradientUnits="userSpaceOnUse" x1="0" y1="33.8" x2="0" y2="109.2">
-      <stop offset="0" stop-color="#e7ebf2"/>
-      <stop offset="0.22" stop-color="#dbe0e9"/>
-      <stop offset="0.5" stop-color="#c7cdd9"/>
-      <stop offset="0.75" stop-color="#adb5c3"/>
-      <stop offset="1" stop-color="#9ca4b4"/>
-    </linearGradient>
     <linearGradient id="rim-top" gradientUnits="userSpaceOnUse" x1="0" y1="33.8" x2="0" y2="109.2">
       <stop offset="0" stop-color="#ffffff" stop-opacity="1"/>
       <stop offset="0.04" stop-color="#feffff" stop-opacity="0.95"/>
@@ -75,25 +68,12 @@
       </g>
     </mask>
   </defs>
-  <g transform="translate(16 15) scale(0.3214) translate(-95 -47.5)">
+  <g transform="translate(18 16) scale(0.3214) translate(-95 -47.5)">
       <circle cx="94.8" cy="48.5" r="28.8" fill="#c9850b"/>
       <circle cx="95.65" cy="48.05" r="28.35" fill="#1758cd"/>
       <circle cx="95" cy="47.5" r="28" fill="url(#sun-g)"/>
     </g>
-    <g transform="translate(41 27) scale(0.2700) translate(-58.7 -71.5)">
-          <g fill="url(#body-whitedim)">
-        <circle cx="49.5" cy="63.6" r="29.8"/>
-        <circle cx="83.6" cy="80.8" r="27.4"/>
-        <circle cx="26" cy="87" r="22"/>
-        <rect x="6.4" y="71.5" width="97.6" height="37.7" rx="18.8"/>
-      </g>
-          <g clip-path="url(#cloud)"><circle cx="34" cy="46" r="40" fill="url(#glow)"/></g>
-          <g clip-path="url(#cloud)" mask="url(#lit-edge)">
-        <rect width="128" height="128" fill="url(#rim-top)"/>
-        <rect width="128" height="128" fill="url(#rim-bottom-neutral)"/>
-      </g>
-        </g>
-    <g transform="translate(28 43) scale(0.4200) translate(-58.7 -71.5)">
+    <g transform="translate(32 35) scale(0.4800) translate(-58.7 -71.5)">
           <g transform="translate(-0.6 1.4)" fill="#3f4a5e" opacity="0.30" filter="url(#cast)">
         <circle cx="49.5" cy="63.6" r="29.8"/>
         <circle cx="83.6" cy="80.8" r="27.4"/>
@@ -106,7 +86,7 @@
         <circle cx="26" cy="87" r="22"/>
         <rect x="6.4" y="71.5" width="97.6" height="37.7" rx="18.8"/>
       </g>
-          <g clip-path="url(#cloud)"><circle cx="30" cy="45" r="40" fill="url(#glow)"/></g>
+          <g clip-path="url(#cloud)"><circle cx="28" cy="52" r="26" fill="url(#glow)"/></g>
           <g clip-path="url(#cloud)" mask="url(#lit-edge)">
         <rect width="128" height="128" fill="url(#rim-top)"/>
         <rect width="128" height="128" fill="url(#rim-bottom-neutral)"/>
