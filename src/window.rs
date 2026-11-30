@@ -2326,6 +2326,14 @@ impl WeatherWindow {
         // to paint its weather behind the city you were actually looking at.
         if self.current_id().as_deref() == Some(page.location.id.as_str()) {
             self.set_bg(sky, intensity);
+            // The sky belongs to the city on screen, so it wears that city's
+            // weather: its wind decides which way the rain falls and how the
+            // clouds run (and the field eases to it rather than snapping),
+            // and its position seeds the field so no two cities show the same
+            // sky and coming back brings the same one back.
+            self.fx.set_wind(current.wind_speed_10m, current.wind_direction_10m);
+            self.fx
+                .set_location(page.location.latitude, page.location.longitude);
             // The visible city also owns the night-sky moon; the field hides
             // it itself for rain, snow, thunder, fog and daylight.
             let (mtilt, msun, malt) =

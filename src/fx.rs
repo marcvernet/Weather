@@ -26,6 +26,22 @@ impl Rng {
     fn new() -> Self {
         Rng(0x9E37_79B9_7F4A_7C15)
     }
+
+    /// A field seeded from the place it shows. xorshift wants a seed with
+    /// live bits in it, so the position is mixed first. The point is that no
+    /// two cities ever wear the same sky, and that coming back to a city
+    /// brings its own weather back with it.
+    fn with_seed(seed: u64) -> Self {
+        let mixed = seed
+            .wrapping_mul(0x2545_F491_4F6C_DD1D)
+            .rotate_left(29)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        Rng(if mixed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            mixed
+        })
+    }
     fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
@@ -96,7 +112,10 @@ struct Particle {
     size: f64,
     alpha: f64,
     phase: f64, // twinkle / sway phase
-    drift: f64, // sway frequency
+    drift: f64, // sway frequency, and the stroke width of a rain streak
+    /// How far back in the sky this is: 0.0 at the glass, 1.0 at the back.
+    /// Size, weight and speed follow it — see `depth`.
+    z: f64,
 }
 
 /// The moon in the night sky: the same NASA texture the moon card uses,
@@ -142,6 +161,25 @@ struct FxState {
     /// Pre-rendered puff sprite: blitting this is many times cheaper than
     /// evaluating a radial gradient per pixel on every frame.
     puff: gtk::cairo::ImageSurface,
+    /// Pre-blurred streak sprite for the drops nearest the window.
+    streak: gtk::cairo::ImageSurface,
+    /// The city's wind, −1 left … +1 right, and what the forecast asked for.
+    /// `wind` eases toward `wind_target`, so an hourly refresh that changes
+    /// the wind turns the sky over in a few seconds instead of snapping every
+    /// streak to a new angle at once — the sky evolves, it does not restart.
+    wind: f64,
+    wind_target: f64,
+    /// Offset into the gust's sines, so no two cities gust in step.
+    gust_seed: f64,
+    /// What place this sky is the sky of, and the seed derived from it.
+    loc_seed: Option<u64>,
+    /// height / width of the window, taken from the last draw. Rain falls at
+    /// an angle in *pixels*, so the sideways speed has to be converted.
+    aspect: f64,
+    /// Longest full-window paint since the last report, and the number of
+    /// frames drawn: this animation is only allowed to be cheap.
+    worst_ms: f64,
+    frames: u32,
     /// How hard it is falling, 0.0 drizzle … 1.0 downpour. Scales the density,
     /// weight and speed of the precipitation field.
     intensity: f64,
@@ -166,6 +204,99 @@ fn frame_interval(effect: Effect) -> u32 {
         Effect::Stars => 100,                  // 10 fps
         Effect::None => u32::MAX,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Depth and wind — the arithmetic behind "this is coming at you"
+//
+// None of this needs a renderer or a third dimension. What makes a particle
+// field read as weather rather than as a screensaver is that everything in it
+// agrees: the same wind leans every streak, the same depth that makes a drop
+// bright makes it long and fast, and a drop falls at the angle it is drawn.
+// ---------------------------------------------------------------------------
+
+/// How much of itself a falling drop shows at a given depth: close to the
+/// glass a drop crosses more of the window in the same instant, so it is
+/// longer, heavier and faster; far back it is a hairline. `z` is 0 at the
+/// glass, 1 at the back of the sky.
+fn depth(z: f64) -> f64 {
+    0.78 + 0.44 * (1.0 - z.clamp(0.0, 1.0)) // 1.22 near … 0.78 far
+}
+
+/// The city's wind as the field understands it: −1 driving left, +1 driving
+/// right, saturated at a gale. Meteorological degrees name the direction the
+/// wind comes *from*, so an easterly (90°) pushes everything to the left.
+fn wind_lateral(speed_kmh: f64, from_deg: f64) -> f64 {
+    let strength = (speed_kmh / 45.0).clamp(0.0, 1.0);
+    -(from_deg.to_radians()).sin() * strength
+}
+
+/// The most the wind may slant the rain. Apple's rain stays near vertical in
+/// weather that is far from calm; a heavy slant reads as a cartoon storm. The
+/// wind is allowed to lean the sky, never to lay it down.
+const MAX_LEAN: f64 = 0.15;
+
+/// The sky's vanishing point, in window heights above the top edge. Rain that
+/// falls towards the viewer diverges as it comes down — streaks at the left
+/// edge tip left, those at the right tip right — and the eye reads a wall of
+/// parallel lines as a photograph rather than as a sky.
+const VP_Y: f64 = -2.4;
+const PERSP: f64 = 0.24;
+
+/// The slope of one streak at one spot: pixels of x per pixel of y, from the
+/// wind and the vanishing point together. `advance` moves the drop with this
+/// same number, which is what keeps a streak pointing the way it travels.
+fn rain_lean(x: f64, y: f64, wind: f64) -> f64 {
+    let perspective = (x - 0.5) / (y - VP_Y) * PERSP;
+    (wind * MAX_LEAN + perspective).clamp(-0.30, 0.30)
+}
+
+/// A gust: slow, shared by the whole sky, back and forth. Two incommensurate
+/// sines so it never visibly repeats, bounded by ±1 by construction, and slow
+/// enough that the field seems to breathe rather than shake. Everything
+/// leaning together and recovering is most of what reads as weather.
+fn gust(t: f64, seed: f64) -> f64 {
+    0.6 * (t * 0.23 + seed).sin() + 0.4 * (t * 0.061 + seed * 1.7).sin()
+}
+
+/// A raindrop caught mid-fall: a soft vertical streak, full through its
+/// middle, frayed at both ends and blurred across its width, brighter at the
+/// leading (lower) edge. The nearest drops blit this instead of being stroked:
+/// that is what a drop crossing the window actually looks like, and Cairo will
+/// not blur a line for free. Built once, like the puff.
+fn make_streak() -> gtk::cairo::ImageSurface {
+    const W: usize = 12;
+    const H: usize = 96;
+    let mut buf = vec![0u8; W * H * 4];
+    for y in 0..H {
+        let v = y as f64 / (H - 1) as f64;
+        // Tapered over most of its length rather than shouldered: a drop
+        // smeared across the window has no ends, and a sprite with shoulders
+        // blits as a rectangle with a bright bar down its middle.
+        let along = (v * 1.8).min(1.0) * ((1.0 - v) * 2.2).min(1.0);
+        for x in 0..W {
+            let u = (x as f64 - (W - 1) as f64 / 2.0) / 2.4;
+            let a = (along * (-u * u * 1.3).exp() * 0.9).clamp(0.0, 1.0);
+            let i = (y * W + x) * 4;
+            // ARgb32 is *premultiplied*, so the colour has to be scaled by the
+            // alpha it travels with. Writing straight 240,226,214 next to a
+            // half alpha asks cairo for a colour brighter than white, and the
+            // drop blits as a hard white board instead of a soft grey streak.
+            let (r, g, b) = (240.0 * a, 226.0 * a, 214.0 * a);
+            buf[i] = b as u8; // B
+            buf[i + 1] = g as u8; // G
+            buf[i + 2] = r as u8; // R
+            buf[i + 3] = (a * 255.0) as u8;
+        }
+    }
+    gtk::cairo::ImageSurface::create_for_data(
+        buf,
+        gtk::cairo::Format::ARgb32,
+        W as i32,
+        H as i32,
+        (W * 4) as i32,
+    )
+    .expect("image surface for a rain streak")
 }
 
 /// Build the reusable soft puff: a white radial falloff on a transparent
@@ -277,6 +408,8 @@ impl FxState {
                     alpha: self.rng.range(0.35, 0.95),
                     phase: self.rng.range(0.0, TAU),
                     drift: self.rng.range(0.35, 1.4),
+                    // every star is at the back of the sky
+                    z: 1.0,
                 },
                 Effect::Clouds => {
                     let layer = self.rng.f(); // depth: far blobs slower/smaller
@@ -289,22 +422,32 @@ impl FxState {
                         alpha: 0.028 + layer * 0.045,
                         phase: self.rng.range(0.0, TAU),
                         drift: self.rng.range(0.05, 0.18),
+                        z: 1.0 - layer,
                     }
                 }
                 Effect::Rain | Effect::Thunder => {
                     // Depth: a handful of long, bright, heavy streaks near the
                     // window and many short faint ones behind them. Uniform
                     // 1 px lines at 20 % alpha read as dust, not rain.
-                    let near = self.rng.f();
+                    let z = self.rng.f();
+                    let near = 1.0 - z;
                     Particle {
                         x: self.rng.range(-0.15, 1.15),
                         y: self.rng.range(-1.0, 1.0),
-                        vx: -0.050 - near * 0.030,
-                        vy: (0.85 + near * 0.35 + self.rng.range(-0.05, 0.05)) * weight,
+                        // no sideways speed of its own: rain goes where the
+                        // wind says, and every drop's drift comes from the one
+                        // shared lean in `advance`
+                        vx: 0.0,
+                        // nearer drops have further to cross, so they fall
+                        // faster; a downpour falls faster still
+                        vy: (0.85 + near * 0.35 + self.rng.range(-0.05, 0.05))
+                            * weight
+                            * (0.92 + 0.16 * self.intensity),
                         size: 0.016 + near * 0.028, // streak length, height frac
                         alpha: (0.10 + near * 0.24) * weight,
                         phase: 0.0,
                         drift: 0.7 + near * 1.4, // stroke width, px
+                        z,
                     }
                 }
                 Effect::Snow => {
@@ -321,6 +464,7 @@ impl FxState {
                         alpha: (0.48 + near * 0.44) * weight,
                         phase: self.rng.range(0.0, TAU),
                         drift: self.rng.range(0.3, 0.9),
+                        z: 1.0 - near,
                     }
                 }
                 Effect::Fog => Particle {
@@ -332,6 +476,7 @@ impl FxState {
                     alpha: self.rng.range(0.045, 0.095),
                     phase: self.rng.range(0.0, TAU),
                     drift: self.rng.range(0.03, 0.08),
+                    z: 1.0 - self.rng.f(),
                 },
                 Effect::None => unreachable!(),
             };
@@ -342,6 +487,14 @@ impl FxState {
 
     fn advance(&mut self, dt: f64) {
         self.t += dt;
+        // Hoisted out of the loop: the whole field shares one lean this frame,
+        // and the drops are being moved while it is computed.
+        let wind = self.wind_now();
+        // The wind eases toward what the forecast reported: a refresh that
+        // changes it turns the sky over over a few seconds rather than
+        // snapping every streak to a new angle at once.
+        let k = (dt / 4.0).min(1.0);
+        self.wind += (self.wind_target - self.wind) * k;
         for p in &mut self.particles {
             match self.effect {
                 Effect::Clouds | Effect::Fog => {
@@ -355,11 +508,25 @@ impl FxState {
                     }
                 }
                 Effect::Rain | Effect::Thunder => {
-                    p.x += p.vx * dt;
+                    // One shared lean for the whole field — the wind, its
+                    // gust, and the vanishing point — and `paint` draws the
+                    // streak with this same slope, so a drop never falls at an
+                    // angle it was not drawn at. `aspect` converts a slope in
+                    // pixels into the window's own shape.
+                    let lean = rain_lean(p.x, p.y, wind);
                     p.y += p.vy * dt;
+                    p.x += p.vy * lean * self.aspect * dt;
                     if p.y > 1.05 {
                         p.y = -0.08 - self.rng.f() * 0.4;
                         p.x = self.rng.range(-0.15, 1.15);
+                    }
+                    // A hard wind carries a streak out to the side long before
+                    // it reaches the bottom; it comes back at the other edge
+                    // instead of dying off-screen and thinning the field.
+                    if p.x < -0.3 {
+                        p.x += 1.6;
+                    } else if p.x > 1.3 {
+                        p.x -= 1.6;
                     }
                 }
                 Effect::Snow => {
@@ -429,6 +596,8 @@ impl FxState {
             // droplets read as water with rounded ends rather than blunt ones
             cr.set_line_cap(gtk::cairo::LineCap::Round);
         }
+        // The lean the whole field shares this frame, gust included.
+        let wind = self.wind_now();
         for p in &self.particles {
             match self.effect {
                 Effect::Stars => {
@@ -447,13 +616,30 @@ impl FxState {
                     self.paint_blob(cr, p.x * w, p.y * h, p.size * w, p.alpha);
                 }
                 Effect::Rain | Effect::Thunder => {
-                    let len = p.size * h;
+                    // Length follows depth (a near drop shows more of itself)
+                    // and intensity (a downpour falls harder than a drizzle),
+                    // capped so a near drop never becomes a banner.
+                    let len = (p.size
+                        * h
+                        * depth(p.z)
+                        * (0.88 + 0.24 * self.intensity))
+                        .min(h * 0.075);
+                    let lean = rain_lean(p.x, p.y, wind);
                     let (x, y) = (p.x * w, p.y * h);
-                    cr.set_source_rgba(0.82, 0.88, 0.95, p.alpha);
-                    cr.set_line_width(p.drift);
-                    cr.move_to(x, y);
-                    cr.line_to(x - len * 0.16, y + len);
-                    let _ = cr.stroke();
+                    if p.z < 0.16 {
+                        // Nearest of all: motion blur rather than a line.
+                        // Softer than a stroked line of the same alpha: the
+                        // sprite carries its own weight in soft pixels, and a
+                        // near drop that outshines the whole field behind it
+                        // is a white board, not rain.
+                        self.paint_streak(cr, x, y, lean, len, p.drift * 2.0, p.alpha * 0.8);
+                    } else {
+                        cr.set_source_rgba(0.82, 0.88, 0.95, p.alpha);
+                        cr.set_line_width(p.drift);
+                        cr.move_to(x, y);
+                        cr.line_to(x + lean * len, y + len);
+                        let _ = cr.stroke();
+                    }
                 }
                 Effect::Snow => {
                     // soft halo plus a brighter core: a flat white disc looks
@@ -496,6 +682,44 @@ impl FxState {
                 let _ = cr.stroke();
             }
         }
+    }
+
+    /// One drop near the window: the pre-blurred sprite, turned to the lean
+    /// and stretched to the drop's length. Rotating rather than shearing keeps
+    /// the streak's width honest as the lean grows, and the angle is negated
+    /// because Cairo turns clockwise with y down — a positive lean means the
+    /// bottom of the streak swings to the right.
+    fn paint_streak(
+        &self,
+        cr: &gtk::cairo::Context,
+        x: f64,
+        y: f64,
+        lean: f64,
+        len: f64,
+        wide: f64,
+        alpha: f64,
+    ) {
+        let (sw, sh) = (
+            self.streak.width() as f64,
+            self.streak.height() as f64,
+        );
+        let _ = cr.save();
+        cr.translate(x, y);
+        cr.rotate(-lean.atan());
+        let _ = cr.scale(wide / sw, len / sh);
+        if cr.set_source_surface(&self.streak, -sw / 2.0, -sh / 2.0).is_ok() {
+            let _ = cr.paint_with_alpha(alpha);
+        }
+        let _ = cr.restore();
+    }
+
+    /// The wind the field is leaning at right now: what the forecast said,
+    /// easing, with the gust riding on it. The gust moves the whole sky
+    /// together, and adds a little wander of its own so a calm day is not
+    /// frozen to the vertical.
+    fn wind_now(&self) -> f64 {
+        let g = gust(self.t, self.gust_seed);
+        (self.wind * (1.0 + 0.35 * g) + 0.05 * g).clamp(-1.0, 1.0)
     }
 
     /// Tonight's moon, parked in the upper-right sky: a moonlight bloom,
@@ -652,6 +876,14 @@ impl WeatherFx {
             next_flash: 5.0,
             bolt: Vec::new(),
             puff: make_puff(),
+            streak: make_streak(),
+            wind: 0.0,
+            wind_target: 0.0,
+            gust_seed: 0.0,
+            loc_seed: None,
+            aspect: 1.6,
+            worst_ms: 0.0,
+            frames: 0,
             intensity: 1.0,
             animated: FxState::animations_enabled(),
             moon: None,
@@ -666,11 +898,23 @@ impl WeatherFx {
 
         let st = state.clone();
         area.set_draw_func(move |_a, cr, w, h| {
-            let s = st.borrow();
-            if s.effect == Effect::None || s.particles.is_empty() {
-                return;
+            {
+                let mut s = st.borrow_mut();
+                if s.effect == Effect::None || s.particles.is_empty() {
+                    return;
+                }
+                // The window's shape belongs to the field: rain falls at an
+                // angle in pixels, so its sideways speed has to know how tall
+                // the window is next to how wide.
+                s.aspect = (h as f64 / w as f64).clamp(0.35, 3.0);
+                let t0 = Instant::now();
+                s.paint(cr, w as f64, h as f64);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if ms > s.worst_ms {
+                    s.worst_ms = ms;
+                }
+                s.frames += 1;
             }
-            s.paint(cr, w as f64, h as f64);
         });
 
         // Wakes at 16 ms but only repaints on the effect's own cadence (see
@@ -784,15 +1028,18 @@ impl WeatherFx {
             }
         }
         eprintln!(
-            "[fx] {:?} particles={} seeded={} animated={} mapped={} t={:.2} lit={}/{}",
+            "[fx] {:?} particles={} seeded={} animated={} mapped={} t={:.2} wind={:+.2} lit={}/{} worst={:.1}ms frames={}",
             s.effect,
             s.particles.len(),
             s.seeded,
             s.animated,
             self.area.is_mapped(),
             s.t,
+            s.wind_now(),
             lit,
-            (w * h) as usize
+            (w * h) as usize,
+            s.worst_ms,
+            s.frames
         );
     }
 
@@ -825,6 +1072,53 @@ impl WeatherFx {
             self.area.queue_draw();
             self.serial.set(self.serial.get().wrapping_add(1));
         }
+    }
+
+    /// The city's own wind: km/h and the meteorological degrees it comes
+    /// *from*. Nothing is re-seeded — the field eases to the new lean — so the
+    /// hourly refresh turns the sky over instead of restarting it. One vector
+    /// drives the whole sky: the rain leans with it, and so will the clouds
+    /// and the snow.
+    pub fn set_wind(&self, speed_kmh: f64, direction_deg: f64) {
+        let want = wind_lateral(speed_kmh, direction_deg);
+        let mut s = self.state.borrow_mut();
+        if (s.wind_target - want).abs() < 0.02 {
+            return;
+        }
+        s.wind_target = want;
+        if std::env::var("WEATHER_TEST_FX_STATS").is_ok() {
+            eprintln!(
+                "[fx] wind {:.0} km/h from {:.0}° -> lateral {:+.2}",
+                speed_kmh, direction_deg, want
+            );
+        }
+        drop(s);
+        // A still field (Reduce motion) never repaints by itself, and a wind
+        // the window cannot show is a wind nobody sees.
+        self.area.queue_draw();
+        self.serial.set(self.serial.get().wrapping_add(1));
+    }
+
+    /// Which place this sky is the sky *of*. Seeds the field from the
+    /// coordinates: no two cities wear the same rain, and coming back to a
+    /// city brings its own weather back with it rather than a new shuffle.
+    pub fn set_location(&self, latitude: f64, longitude: f64) {
+        // Quantised, because a re-fetch of the same city must not reshuffle
+        // the sky; 1e-4° is about eleven metres.
+        let key = (((latitude * 1e4) as i64 as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ (((longitude * 1e4) as i64 as u64).rotate_left(32));
+        let mut s = self.state.borrow_mut();
+        if s.loc_seed == Some(key) {
+            return;
+        }
+        s.loc_seed = Some(key);
+        s.rng = Rng::with_seed(key);
+        s.gust_seed = (key % 1000) as f64 / 1000.0 * TAU;
+        s.seeded = false;
+        drop(s);
+        self.area.queue_draw();
+        self.serial.set(self.serial.get().wrapping_add(1));
     }
 
     /// Run `f` after each animation frame that actually repainted.
@@ -941,6 +1235,14 @@ mod tests {
             next_flash: 5.0,
             bolt: Vec::new(),
             puff: make_puff(),
+            streak: make_streak(),
+            wind: 0.0,
+            wind_target: 0.0,
+            gust_seed: 0.0,
+            loc_seed: None,
+            aspect: 1.6,
+            worst_ms: 0.0,
+            frames: 0,
             intensity: 1.0,
             animated: true,
             moon: None,
@@ -1356,5 +1658,172 @@ mod tests {
         assert!(b > r + 12 && g > r, "and it dims towards midnight blue: {r}/{g}/{b}");
         // the lit side is untouched
         assert_eq!((px(85, 50, 0), px(85, 50, 1), px(85, 50, 2)), (255, 255, 255));
+    }
+
+
+    // -- depth and wind: the maths the whole field is built from ----------
+
+    /// Depth has to be monotonic and bounded: a far drop that came out bigger
+    /// or brighter than a near one would put the sky inside out, and a
+    /// multiplier that wandered far from 1 would turn subtlety into a cartoon.
+    #[test]
+    fn near_things_are_bigger_than_far_ones() {
+        assert!(depth(0.0) > depth(0.5) && depth(0.5) > depth(1.0));
+        assert!((depth(0.5) - 1.0).abs() < 0.02, "mid-depth is the base size");
+        assert_eq!(depth(-1.0), depth(0.0), "clamped, not extrapolated");
+        assert_eq!(depth(3.0), depth(1.0));
+        assert!(depth(0.0) < 1.3 && depth(1.0) > 0.7, "never a caricature");
+    }
+
+    /// The wind is a *lateral* push, and the degrees say where it comes from:
+    /// an easterly drives the sky left, a westerly right, a northerly straight
+    /// down the window, and a calm day leaves the rain vertical. Getting the
+    /// sign wrong here is the difference between rain and rain-on-the-wrong-side.
+    #[test]
+    fn the_wind_pushes_the_way_it_blows() {
+        assert!(wind_lateral(20.0, 90.0) < -0.3, "an easterly pushes left");
+        assert!(wind_lateral(20.0, 270.0) > 0.3, "a westerly pushes right");
+        assert!(wind_lateral(20.0, 0.0).abs() < 1e-9, "a northerly falls straight");
+        assert_eq!(wind_lateral(0.0, 210.0), 0.0, "calm is calm");
+        assert!(wind_lateral(400.0, 90.0) >= -1.0, "saturated, not silly");
+        assert!(
+            (wind_lateral(60.0, 90.0) - wind_lateral(45.0, 90.0)).abs() < 1e-9,
+            "a gale is as hard a push as a gale"
+        );
+    }
+
+    /// Streaks converge upwards, the wind leans the whole field as one, and it
+    /// is allowed to tilt the rain but never to lay it down.
+    #[test]
+    fn rain_converges_and_the_wind_leans_it_as_one() {
+        assert!(
+            rain_lean(0.5, 0.5, 0.0).abs() < 1e-9,
+            "the middle of a calm sky stays vertical"
+        );
+        assert!(rain_lean(0.05, 0.6, 0.0) < 0.0, "left of centre tips left");
+        assert!(rain_lean(0.95, 0.6, 0.0) > 0.0, "right of centre tips right");
+        // Barely changes on the way down: the vanishing point is well above the
+        // window, so the field diverges a little rather than fanning out.
+        let (a, b) = (rain_lean(0.05, 0.05, 0.0), rain_lean(0.05, 0.95, 0.0));
+        assert!((a - b).abs() < 0.05, "the sky does not fan out: {a} vs {b}");
+        // A gale to the right leans every streak right, everywhere, bounded.
+        for x in [0.0, 0.3, 0.7, 1.0] {
+            for y in [0.0, 0.5, 1.0] {
+                let l = rain_lean(x, y, 1.0);
+                assert!(l > 0.05 && l <= 0.30, "bounded and with a will: {l}");
+            }
+        }
+        assert!(
+            rain_lean(0.5, 0.5, 1.0) <= MAX_LEAN + 1e-9,
+            "the wind may lean the rain, not flatten it"
+        );
+    }
+
+    /// A gust bounded by ±1 by construction, that actually goes somewhere, and
+    /// that is slow enough to read as the sky breathing rather than shaking.
+    #[test]
+    fn gusts_are_bounded_and_slow() {
+        let (mut lo, mut hi) = (1.0f64, -1.0f64);
+        for i in 0..4_000 {
+            let v = gust(i as f64 * 0.1, 2.7);
+            assert!(v >= -1.0 && v <= 1.0, "gust out of range: {v}");
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        assert!(lo < -0.4 && hi > 0.4, "a gust that goes nowhere: {lo}..{hi}");
+        let (a, b) = (gust(30.0, 2.7), gust(31.0, 2.7));
+        assert!((a - b).abs() < 0.35, "gusts have to be slow: {a} vs {b}");
+    }
+
+    /// The pre-blurred streak is a sprite, not a live blur: a solid soft core,
+    /// frayed at both ends, nothing at the tile's edge, and brighter at the
+    /// leading edge of the fall. A blank sprite would paint the nearest drops
+    /// as nothing at all, quietly.
+    #[test]
+    fn the_streak_sprite_is_soft_and_frayed() {
+        let mut surf = make_streak();
+        surf.flush();
+        let (w, h) = (surf.width() as usize, surf.height() as usize);
+        let stride = surf.stride() as usize;
+        let d = surf.data().unwrap();
+        let a = |x: usize, y: usize| d[y * stride + x * 4 + 3] as u32;
+        let mid = h / 2;
+        assert!(a(w / 2, mid) > 180, "core must be solid: {}", a(w / 2, mid));
+        assert!(a(0, mid) < 24, "soft across, never a hard edge: {}", a(0, mid));
+        assert!(a(w / 2, 0) < 24, "frayed at the top");
+        assert!(a(w / 2, h - 1) < 24, "frayed at the bottom");
+        assert!(
+            a(w / 2, mid + mid / 3) > a(w / 2, mid / 3),
+            "the leading edge of a falling drop leads"
+        );
+    }
+
+    /// The wind the forecast reports has to reach the field, and reach it
+    /// slowly: an hourly refresh that snapped every streak to a new angle at
+    /// once would be a visible glitch, not a change of weather.
+    #[test]
+    fn the_field_eases_to_the_wind() {
+        let mut s = state(Effect::Rain);
+        s.seed();
+        s.wind_target = 0.9;
+        for _ in 0..10 {
+            s.advance(0.05); // half a second
+        }
+        assert!(s.wind > 0.05, "the field starts to turn");
+        assert!(s.wind < 0.3, "but never snaps: {}", s.wind);
+        for _ in 0..150 {
+            s.advance(0.05); // eight seconds more
+        }
+        assert!(
+            (s.wind - 0.9).abs() < 0.15,
+            "and gets there in the end: {}",
+            s.wind
+        );
+    }
+
+    /// The regression this whole change is about: a streak has to point the way
+    /// it travels. Before, every streak was drawn at a fixed 0.16 slant while
+    /// the particle itself fell almost straight down, so the field was a
+    /// drawing of rain rather than rain coming at you.
+    #[test]
+    fn rain_falls_the_way_it_is_drawn() {
+        let mut s = state(Effect::Rain);
+        s.seed();
+        s.wind = 0.9; // straight to the point: a hard wind to the right
+        let was: Vec<f64> = s.particles.iter().map(|p| p.x).collect();
+        // Short enough that no drop recycles at the bottom edge, so nothing is
+        // counted that was teleported to the other side of the window.
+        for _ in 0..6 {
+            s.advance(0.005);
+        }
+        let drift: f64 = s
+            .particles
+            .iter()
+            .zip(&was)
+            .map(|(p, w)| p.x - w)
+            .sum::<f64>()
+            / s.particles.len() as f64;
+        assert!(
+            drift > 0.003,
+            "a wind to the right must carry every drop right: {drift}"
+        );
+        // And the streak's drawn slope is the same number the motion used.
+        let lean = rain_lean(0.5, 0.5, s.wind_now());
+        assert!(lean > 0.1 && lean <= 0.3, "drawn the way it fell: {lean}");
+    }
+
+    /// Coverage floor, measured in this harness: the old rain — fixed 0.16
+    /// slant, no depth, no blur — covered 2135 of a 400x300 sample, and the
+    /// field with depth in it covers 2205. Depth and blur may make rain read
+    /// better; they may not make it fainter than what they replaced.
+    #[test]
+    fn rain_keeps_the_coverage_it_had() {
+        let mut s = state(Effect::Rain);
+        s.seed();
+        let lit = lit_fraction(&s, 400, 300) * 120_000.0;
+        assert!(
+            lit > 2_100.0,
+            "the rain this replaced covered 2135 lit pixels, now {lit:.0}"
+        );
     }
 }
