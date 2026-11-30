@@ -163,6 +163,10 @@ struct FxState {
     puff: gtk::cairo::ImageSurface,
     /// Pre-blurred streak sprite for the drops nearest the window.
     streak: gtk::cairo::ImageSurface,
+    /// Three crystal sprites for the snow, one per size tier. Only the near
+    /// layer needs one: the back of the sky blits `puff`, which is soft by
+    /// construction, and that is where depth of field comes from.
+    flakes: [gtk::cairo::ImageSurface; 3],
     /// The city's wind, −1 left … +1 right, and what the forecast asked for.
     /// `wind` eases toward `wind_target`, so an hourly refresh that changes
     /// the wind turns the sky over in a few seconds instead of snapping every
@@ -257,6 +261,111 @@ fn rain_lean(x: f64, y: f64, wind: f64) -> f64 {
 /// leaning together and recovering is most of what reads as weather.
 fn gust(t: f64, seed: f64) -> f64 {
     0.6 * (t * 0.23 + seed).sin() + 0.4 * (t * 0.061 + seed * 1.7).sin()
+}
+
+/// How bright the two soft layers under a flake are. They are the fog the
+/// crystal sits in: enough to give a flake mass and to carry the coverage the
+/// old field had, little enough that the arms still stand out of it. Measured
+/// rather than guessed — at 0.34/0.26 the bloom reached 60 % white under the
+/// crystal and no arm pixel had a darker neighbour anywhere, which is another
+/// way of saying the crystal was not visible.
+const BLOOM_WIDE: f64 = 0.20;
+const BLOOM_CORE: f64 = 0.14;
+
+/// The radii the three flake sprites stand for, in device pixels. A flake is
+/// blitted scaled to its own size, so three shapes cover the whole field.
+const FLAKE_R: [f64; 3] = [2.2, 3.4, 5.0];
+/// How thick the arms are, as a fraction of the flake's radius. Held to a
+/// floor of half a pixel so the smallest sprite survives anti-aliasing, and
+/// kept thin above that so a big flake is six arms with sky between them
+/// rather than a disc with a decoration on it.
+const ARM_W: f64 = 0.15;
+
+/// One snowflake, drawn once at startup and blitted ever after. Six arms with
+/// two pairs of side branches is the shape the eye reads as a flake rather
+/// than as a dot; at the four to ten pixels a flake actually reaches on
+/// screen the branches are barely there, but "barely there" is exactly what
+/// separates a snowflake from a bullet at a glance.
+fn make_flake(r: f64) -> gtk::cairo::ImageSurface {
+    let n = (2.0 * r + 3.0).ceil() as i32;
+    let surf =
+        gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, n, n).expect("flake surface");
+    if let Ok(cr) = gtk::cairo::Context::new(&surf) {
+        let c = n as f64 / 2.0;
+        cr.translate(c, c);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        // A hair of blue: the same cold white as the rain streaks.
+        cr.set_source_rgb(0.94, 0.97, 1.0);
+        for k in 0..6 {
+            let _ = cr.save();
+            cr.rotate(k as f64 * TAU / 6.0);
+            cr.set_line_width((r * ARM_W).max(0.55));
+            let _ = cr.move_to(0.0, 0.0);
+            let _ = cr.line_to(0.0, -r);
+            let _ = cr.stroke();
+            // the branches: lower and longer than the upper, as they grow
+            for (at, len) in [(0.42, 0.40), (0.72, 0.26)] {
+                cr.set_line_width((r * ARM_W * 0.72).max(0.5));
+                for dir in [-1.0, 1.0] {
+                    let _ = cr.move_to(0.0, -r * at);
+                    let _ = cr.line_to(dir * r * len * 0.75, -r * (at + len * 0.62));
+                    let _ = cr.stroke();
+                }
+            }
+            let _ = cr.restore();
+        }
+        // and a solid centre, so the six arms do not meet in a hole
+        cr.arc(0.0, 0.0, (r * 0.22).max(0.45), 0.0, TAU);
+        let _ = cr.fill();
+    }
+    surf
+}
+
+/// Which of the three sprites a flake of this radius blits. The bounds are
+/// the radii themselves, so the atlas and the field cannot drift apart: a
+/// flake always gets a sprite no bigger than it needs and never one it has to
+/// be shrunk into.
+fn flake_row(r: f64) -> usize {
+    if r > FLAKE_R[1] {
+        2
+    } else if r > FLAKE_R[0] {
+        1
+    } else {
+        0
+    }
+}
+
+/// How fast a flake of this radius turns. A big crystal has inertia and
+/// lazy-rolls; a speck whips round. `flake_squash` is the shape that makes
+/// visible.
+fn flake_rate(r: f64) -> f64 {
+    0.55 / (0.55 + r * 0.35)
+}
+
+/// The silhouette of a tumbling disc: it is full width face-on and a line
+/// edge-on, so the sprite is squashed along its own axis as it turns. Held
+/// above 45 % — a flake thinner than that reads as a dash, and dashes are
+/// what rain does.
+fn flake_squash(turn: f64) -> f64 {
+    0.45 + 0.55 * (turn * 2.0).cos().abs()
+}
+
+/// Build the three sprites. Only the near layer needs one: the flakes at the
+/// back of the sky are out of focus and are painted from the cloud puff, which
+/// is pre-blurred at 96 px and downscales to a genuine softness. (A second,
+/// smaller set of crystal sprites was tried for the far layer, drawn at a
+/// third of the size so Cairo's resampler would blur them on the way up. It
+/// did the opposite: a five-pixel drawing has a solid centre, and scaling that
+/// up by 2.6 lays down a hard white block. Measured against the crisp sprite
+/// it came out with nine times the sharp pixels of the flake it was supposed
+/// to be the blurred twin of. A renderer that cannot blur has to borrow its
+/// softness from something that was soft to begin with.)
+fn make_flakes() -> [gtk::cairo::ImageSurface; 3] {
+    [
+        make_flake(FLAKE_R[0]),
+        make_flake(FLAKE_R[1]),
+        make_flake(FLAKE_R[2]),
+    ]
 }
 
 /// A raindrop caught mid-fall: a soft vertical streak, full through its
@@ -530,11 +639,25 @@ impl FxState {
                     }
                 }
                 Effect::Snow => {
-                    p.y += p.vy * dt;
-                    p.x += ((self.t * p.drift + p.phase).sin() * 0.012 + 0.004) * dt;
+                    // Flakes are light. The city's wind takes the whole field
+                    // sideways, each flake swings on a sway of its own, the
+                    // near ones visibly more than the far (the same parallax
+                    // the rain has), and now and then an updraft holds one
+                    // back without ever turning it upwards.
+                    let near = 1.35 - 0.5 * p.z;
+                    let sway = (self.t * p.drift + p.phase).sin() * 0.012 * near;
+                    let breeze = wind * 0.055 * near;
+                    let lift = (((self.t * 0.13 + p.phase * 3.0).sin() - 0.8) / 0.2).clamp(0.0, 1.0);
+                    p.y += p.vy * (1.0 - 0.32 * lift) * dt;
+                    p.x += (sway + breeze) * dt;
                     if p.y > 1.05 {
                         p.y = -0.05 - self.rng.f() * 0.3;
                         p.x = self.rng.range(-0.05, 1.05);
+                    }
+                    if p.x < -0.12 {
+                        p.x += 1.24;
+                    } else if p.x > 1.12 {
+                        p.x -= 1.24;
                     }
                 }
                 _ => {}
@@ -642,15 +765,49 @@ impl FxState {
                     }
                 }
                 Effect::Snow => {
-                    // soft halo plus a brighter core: a flat white disc looks
-                    // like a dot, this looks like a flake
+                    // A flake is a *flat object*, and that is the whole cue:
+                    // seen face on it shows its arms, seen edge on it is a
+                    // smear. So the sprite is turned about the viewing axis
+                    // and squashed along its own — the same ellipse a tumbling
+                    // disc draws — never thinner than 45 % of itself, because
+                    // below that it reads as a dash, not as weather.
                     let (x, y) = (p.x * w, p.y * h);
-                    cr.set_source_rgba(1.0, 1.0, 1.0, p.alpha * 0.22);
-                    cr.arc(x, y, p.size * 1.9, 0.0, TAU);
-                    let _ = cr.fill();
-                    cr.set_source_rgba(1.0, 1.0, 1.0, p.alpha);
-                    cr.arc(x, y, p.size, 0.0, TAU);
-                    let _ = cr.fill();
+                    let r = p.size;
+                    // The air around it brightens before the shape arrives:
+                    // snow through a window is a softness first and a crystal
+                    // second, and the arms only read as structure inside that
+                    // bloom. Two splats of the cloud puff, a wide faint one
+                    // under a narrower dimmer one, because the puff is the
+                    // only thing in here that fades to nothing without an edge.
+                    // (Three nested filled discs were tried first: they
+                    // measured better than this and every flake had a coin
+                    // standing in it.)
+                    self.paint_splat(cr, x, y, r * 3.4, p.alpha * BLOOM_WIDE);
+                    self.paint_splat(cr, x, y, r * 1.25, p.alpha * BLOOM_CORE);
+                    if p.z < 0.5 {
+                        // Near the glass: a crystal, turned and squashed about
+                        // its own axis, the one layer of the sky with edges.
+                        let row = flake_row(r);
+                        let tile = &self.flakes[row];
+                        let tn = tile.width() as f64;
+                        let turn = p.phase + self.t * flake_rate(r);
+                        let squash = flake_squash(turn);
+                        let want = r / FLAKE_R[row];
+                        let _ = cr.save();
+                        cr.translate(x, y);
+                        cr.rotate(turn * 0.5);
+                        let _ = cr.scale(want * squash, want);
+                        if cr.set_source_surface(tile, -tn / 2.0, -tn / 2.0).is_ok() {
+                            let _ = cr.paint_with_alpha(p.alpha * 0.95);
+                        }
+                        let _ = cr.restore();
+                    } else {
+                        // The back of the sky, out of focus: no crystal, no
+                        // hard core, just the puff. A flake that far away is
+                        // too small for its arms to exist, and this is the
+                        // only softness Cairo will give for nothing.
+                        self.paint_splat(cr, x, y, r * 1.35, p.alpha * 0.5);
+                    }
                 }
                 Effect::None => {}
             }
@@ -827,6 +984,23 @@ impl FxState {
     }
 
     /// A wispy stretched cloud puff: radial gradient, flattened vertically.
+    /// The puff, un-squashed: a round softness rather than a cloud. This is
+    /// the far layer of the snow — depth of field in a renderer with no blur.
+    fn paint_splat(&self, cr: &gtk::cairo::Context, cx: f64, cy: f64, r: f64, alpha: f64) {
+        let _ = cr.save();
+        cr.translate(cx, cy);
+        let n = self.puff.width().max(1) as f64;
+        let k = (r * 2.0) / n;
+        let _ = cr.scale(k, k);
+        if cr
+            .set_source_surface(&self.puff, -n / 2.0, -n / 2.0)
+            .is_ok()
+        {
+            let _ = cr.paint_with_alpha(alpha);
+        }
+        let _ = cr.restore();
+    }
+
     fn paint_blob(&self, cr: &gtk::cairo::Context, cx: f64, cy: f64, r: f64, alpha: f64) {
         let _ = cr.save();
         cr.translate(cx, cy);
@@ -877,6 +1051,7 @@ impl WeatherFx {
             bolt: Vec::new(),
             puff: make_puff(),
             streak: make_streak(),
+            flakes: make_flakes(),
             wind: 0.0,
             wind_target: 0.0,
             gust_seed: 0.0,
@@ -970,6 +1145,20 @@ impl WeatherFx {
             hooks,
         };
 
+        // Debug hook: `WEATHER_TEST_SHOT=1` writes the field out as raw
+        // pixels so it can be looked at. Measured coverage cannot say what a
+        // field *looks* like, and the premultiplied-sprite bug — which painted
+        // plenty of pixels and passed every assertion — is what convinced me
+        // that this belongs in the app rather than in a throwaway test. Cairo's
+        // PNG writer is not compiled into this build, so the bytes go out raw
+        // and a ten-line Python pass packs them into a PNG.
+        if std::env::var("WEATHER_TEST_SHOT").is_ok() {
+            let fx = this.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(4_000), move || {
+                fx.dump_shot();
+            });
+        }
+
         // Debug hook: report what the field actually contains and paints, so
         // the animation layer can be verified without a screenshot.
         if std::env::var("WEATHER_TEST_FX_STATS").is_ok() {
@@ -1041,6 +1230,81 @@ impl WeatherFx {
             s.worst_ms,
             s.frames
         );
+    }
+
+    /// `WEATHER_TEST_SHOT=1`: the field as it is actually being painted right
+    /// now — its own effect, its own wind, its own evolution — laid over a
+    /// dark gradient and written to the app's cache directory as a PPM, with
+    /// what produced it in a `.txt` beside it. Same shape as the moon card's
+    /// dump, and for the same reason: a screenshot of the window is not always
+    /// available, and a number cannot tell you what a field looks like. The
+    /// weather's own colours are kept; only the backdrop is invented.
+    fn dump_shot(&self) {
+        use gtk::cairo::{Context, Format, ImageSurface};
+        let (aw, ah) = (self.area.width().max(1), self.area.height().max(1));
+        let (w, h) = (aw.clamp(320, 700), ah.clamp(400, 900));
+        let mut surf = match ImageSurface::create(Format::ARgb32, w, h) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        {
+            let cr = match Context::new(&surf) {
+                Ok(cr) => cr,
+                Err(_) => return,
+            };
+            // roughly the night sky the field normally sits on
+            let g = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, h as f64);
+            let _ = g.add_color_stop_rgba(0.0, 0.07, 0.10, 0.17, 1.0);
+            let _ = g.add_color_stop_rgba(1.0, 0.13, 0.17, 0.25, 1.0);
+            let _ = cr.set_source(g);
+            let _ = cr.paint();
+            let s = self.state.borrow();
+            s.paint(&cr, w as f64, h as f64);
+        }
+        surf.flush();
+        let stride = surf.stride() as usize;
+        let data = match surf.data() {
+            Ok(d) => d.to_vec(),
+            Err(_) => return,
+        };
+        let mut out = Vec::with_capacity(24 + (w * h * 3) as usize);
+        out.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = y * stride + x * 4;
+                out.push(data[i + 2]); // R
+                out.push(data[i + 1]); // G
+                out.push(data[i + 0]); // B
+            }
+        }
+        let dir = glib::user_cache_dir().join("com.github.marcvernet.Weather");
+        let _ = std::fs::create_dir_all(&dir);
+        let s = self.state.borrow();
+        // what the picture is, so the file is interpretable after the fact
+        let _ = std::fs::write(
+            dir.join("shot.txt"),
+            format!(
+                "effect={:?} intensity={:.2} wind={:+.3} (target {:+.3}) t={:.2}\n\
+                 window={}x{} drawn={}x{} particles={} seeded={} animated={}\n",
+                s.effect,
+                s.intensity,
+                s.wind_now(),
+                s.wind_target,
+                s.t,
+                self.area.width(),
+                self.area.height(),
+                w,
+                h,
+                s.particles.len(),
+                s.seeded,
+                s.animated,
+            ),
+        );
+        drop(s);
+        match std::fs::write(dir.join("shot.ppm"), &out) {
+            Ok(_) => eprintln!("[fx] shot {}x{} -> {}/shot.ppm", w, h, dir.display()),
+            Err(e) => eprintln!("[fx] shot failed: {e}"),
+        }
     }
 
     /// Switch the animation for the given weather condition (or the
@@ -1236,6 +1500,7 @@ mod tests {
             bolt: Vec::new(),
             puff: make_puff(),
             streak: make_streak(),
+            flakes: make_flakes(),
             wind: 0.0,
             wind_target: 0.0,
             gust_seed: 0.0,
@@ -1810,6 +2075,393 @@ mod tests {
         // And the streak's drawn slope is the same number the motion used.
         let lean = rain_lean(0.5, 0.5, s.wind_now());
         assert!(lean > 0.1 && lean <= 0.3, "drawn the way it fell: {lean}");
+    }
+
+    /// Coverage floors for snow, measured in this harness. The old field —
+    /// two filled discs per flake, no shape, no depth — covered 6773 of a
+    /// 400x300 sample at full intensity and 4832 at a light snowfall. Crystals,
+    /// depth of field and tumbling are all welcome; a field that gets fainter
+    /// than what it replaced is not.
+    #[test]
+    fn snow_keeps_the_coverage_it_had() {
+        let mut s = state(Effect::Snow);
+        s.seed();
+        let lit = lit_fraction(&s, 400, 300) * 120_000.0;
+        assert!(
+            lit > 6_600.0,
+            "snow covered 6773 lit pixels before this change, now {lit:.0}"
+        );
+        let mut light = state(Effect::Snow);
+        light.intensity = 0.4;
+        light.seed();
+        let thin = lit_fraction(&light, 400, 300) * 120_000.0;
+        assert!(thin > 4_700.0, "a light snowfall vanished: {thin:.0}");
+        assert!(
+            thin < lit * 0.9,
+            "and a light snowfall must still be lighter than a heavy one"
+        );
+    }
+
+    /// The atlas: one sprite per size tier, each of them actually painted, and
+    /// none of them blank, bleeding into its corner, or wider than the flake
+    /// it was drawn for.
+    #[test]
+    fn the_flake_atlas_is_complete() {
+        for (row, r) in FLAKE_R.iter().enumerate() {
+            // Built directly rather than read out of the atlas: cairo only
+            // lends pixel data to the one Rust handle that owns the buffer, so
+            // a cloned surface has nothing to show.
+            let mut surf = make_flake(*r);
+            assert_eq!(
+                surf.width(),
+                make_flakes()[row].width(),
+                "the atlas does not hold what this builder makes"
+            );
+            surf.flush();
+            let n = surf.width() as usize;
+            let stride = surf.stride() as usize;
+            let d = surf.data().unwrap();
+            let a = |x: usize, y: usize| d[y * stride + x * 4 + 3] as u32;
+            let brightest = (0..n).flat_map(|y| (0..n).map(move |x| a(x, y))).max().unwrap();
+            assert!(brightest > 120, "tier {row} of the atlas is blank");
+            assert_eq!(a(0, 0), 0, "and must not bleed into its corner");
+        }
+    }
+
+    /// Six arms, not a blob and not a twelve-pointed star: ink along each arm,
+    /// nothing in the gaps between them. Sampled on the biggest sprite, where
+    /// the shape is the whole reason a sprite was drawn at all.
+    #[test]
+    fn the_flake_has_six_arms() {
+        let r = FLAKE_R[2];
+        let mut surf = make_flake(r);
+        {
+            // the one handle that owns the buffer may read it
+            surf.flush();
+        }
+        let n = surf.width() as usize;
+        let stride = surf.stride() as usize;
+        // copied out, so that the buffer's only owner is free again for the
+        // clone the ink census below needs
+        let d = surf.data().unwrap().to_vec();
+        let a = |x: i32, y: i32| -> u32 {
+            if x < 0 || y < 0 || x as usize >= n || y as usize >= n {
+                return 0;
+            }
+            d[y as usize * stride + x as usize * 4 + 3] as u32
+        };
+        let c = n as f64 / 2.0;
+        let px = |rad: f64, ang: f64| {
+            a(
+                (c + r * rad * ang.cos()) as i32,
+                (c + r * rad * ang.sin()) as i32,
+            )
+        };
+        for k in 0..6 {
+            let arm = -std::f64::consts::FRAC_PI_2 + k as f64 * TAU / 6.0;
+            // Out on the arm: a blob and a bullet both pass this, so the gaps
+            // are what prove six arms rather than a disc. Out at the tips, where a crystal is arms and nothing else:
+            // the side branches have ended by here, so the gaps between the
+            // six are empty again. Deeper in they are not — the neighbours'
+            // branches swing round and meet, which is what a branched crystal
+            // does — and a filled disc would ink every one of these gaps.
+            assert!(px(0.95, arm) > 40, "arm {k} is missing");
+            assert!(
+                px(0.95, arm + std::f64::consts::FRAC_PI_6) < 30,
+                "arm {k} has no gap: it is a disc, not a crystal"
+            );
+            // and the crystal is opposite itself, as a hexagonal one is
+            assert!(
+                (px(0.95, arm) as i64 - px(0.95, arm + std::f64::consts::PI) as i64).abs() < 90,
+                "arm {k} and its opposite disagree"
+            );
+        }
+        // And it has to be far less *visible* ink than the disc it fits
+        // inside. Threshold matters: cairo anti-aliases a one-pixel arm into
+        // a halo that lifts every pixel in the field above 40, so at that
+        // level even a real crystal measures 83 percent inked and the
+        // assertion says nothing. Above 200 the halo is gone and the truth
+        // shows — and the
+        // control below is what makes the number mean something rather than
+        // just being a figure I hoped for.
+        // Takes the surface by value: cairo hands pixel data to the one Rust
+        // handle that owns the buffer, and a shared handle has nothing to show.
+        // The census builds its own surface: cairo will not hand out pixel
+        // data while anything else holds the buffer, and cloning bumps cairo's
+        // own reference count, not just Rust's. So each shape is measured as
+        // it is freshly drawn, which is what we want anyway.
+        let census = |build: &dyn Fn(i32) -> gtk::cairo::ImageSurface,
+                      side: i32,
+                      min: u8|
+              -> (usize, usize) {
+            let mut s = build(side);
+            s.flush();
+            let n = s.width() as usize;
+            let st = s.stride() as usize;
+            let d = s.data().unwrap().to_vec();
+            let mut inked = 0usize;
+            for y in 0..n {
+                for x in 0..n {
+                    if d[y * st + x * 4 + 3] > min {
+                        inked += 1;
+                    }
+                }
+            }
+            (inked, n * n)
+        };
+        let (inked, _) = census(&|_| make_flake(r), surf.width(), 200);
+        let disc = std::f64::consts::PI * r * r;
+        assert!(
+            (inked as f64) < disc * 0.45,
+            "the crystal is a disc with a decoration on it: {inked} visible pixels of {disc:.0}"
+        );
+        // The control: a filled disc of the same radius, drawn the same way.
+        // If this does not come out solid, the test cannot tell the two apart
+        // and the assertion above is measuring cairo rather than the flake.
+        let (solid_inked, _) = census(
+            &|side| {
+                let surf =
+                    gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, side, side)
+                        .unwrap();
+                let cr = gtk::cairo::Context::new(&surf).unwrap();
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.arc(side as f64 / 2.0, side as f64 / 2.0, r, 0.0, TAU);
+                let _ = cr.fill();
+                surf
+            },
+            (2.0 * r + 3.0).ceil() as i32,
+            200,
+        );
+        assert!(
+            solid_inked as f64 > disc * 0.8,
+            "the control disc is not solid ({solid_inked} of {disc:.0}), so the test proves nothing"
+        );
+        assert!(
+            (inked as f64) < solid_inked as f64 * 0.45,
+            "the crystal is barely airier than a bullet: {inked} vs {solid_inked}"
+        );
+    }
+
+    /// Every flake blits one of six sprites, so the row picker has to be the
+    /// atlas the field actually paints with. A row past the end would panic;
+    /// a flake handed a sprite much bigger than itself would be quietly
+    /// shrunk, and a shrunk crystal loses exactly the arms this atlas was
+    /// drawn to have.
+    #[test]
+    fn every_flake_gets_a_sprite_it_was_drawn_for() {
+        let atlas = make_flakes();
+        assert_eq!(atlas.len(), 3, "one sprite per size tier");
+        // the range the seeder produces, plus the edges. Below FLAKE_R[2] a
+        // flake must never be handed a sprite it has to shrink into: shrinking
+        // is what erases the arms the sprite exists to have.
+        for r in [0.8f64, 1.5, 2.2, 2.4, 3.0, 3.4, 4.4, 5.0] {
+            let row = flake_row(r);
+            assert!(row < 3, "a flake of r={r} fell out of the atlas");
+            let sprite_r = (atlas[row].width() - 3) as f64 / 2.0;
+            assert!(
+                sprite_r >= r * 0.85,
+                "a flake of r={r} was handed a sprite of r={sprite_r:.1}: it would be scaled down"
+            );
+        }
+        assert_eq!(
+            (flake_row(1.5), flake_row(3.0), flake_row(4.4)),
+            (0, 1, 2),
+            "and the three tiers must really be three tiers"
+        );
+    }
+
+    /// A tumbling disc is squashed along its own axis, full width face-on and
+    /// a line edge-on. Two things can only be checked from outside: that it
+    /// never collapses into a dash, and that a big crystal turns slower than
+    /// a speck — the inertia that makes the field look like objects rather
+    /// than like texture.
+    #[test]
+    fn flakes_tumble_without_collapsing() {
+        for r in [1.5f64, 2.2, 3.4, 4.4, 5.0] {
+            let mut min = f64::MAX;
+            let mut max = 0.0f64;
+            for i in 0..640 {
+                let sq = flake_squash(i as f64 * 0.11 + r);
+                assert!(sq.is_finite(), "a flake's shape went NaN at r={r}");
+                min = min.min(sq);
+                max = max.max(sq);
+            }
+            assert!(min > 0.4, "a flake of r={r} collapsed to {min:.2}: that is a dash");
+            assert!(max <= 1.001, "a flake of r={r} grew to {max:.2}: it has become a blob");
+            assert!(
+                max - min > 0.4,
+                "a flake of r={r} barely turns: {min:.2}..{max:.2}"
+            );
+        }
+        assert!(
+            flake_rate(4.4) < flake_rate(1.6) * 0.85,
+            "a big crystal must lazy-roll beside a whipping speck: {:.2} vs {:.2}",
+            flake_rate(4.4),
+            flake_rate(1.6)
+        );
+    }
+
+    /// The claim this whole layer rests on: a flake at the back of the sky is
+    /// out of focus. Brightness cannot show it — a blurred flake lights about
+    /// as many pixels as a crisp one, which is why the coverage floors pass
+    /// either way, and why the first far layer, which was sharper than the
+    /// near one it was supposed to soften, measured perfectly.
+    ///
+    /// So this counts edges, the way an autofocus algorithm does: the sum of
+    /// the alpha steps between neighbouring pixels. And the steps have to be
+    /// *inside* the flake — counting every step would score a smooth blob on
+    /// its own silhouette, and a bloom that fades to nothing has a boundary
+    /// with a lot of steps in it, which is how that first version measured as
+    /// sharp as a crystal. Between two pixels that are both already lit, only
+    /// real structure makes a difference: an arm beside the glow it sits in,
+    /// and nothing at all in a smudge.
+    ///
+    /// Size and alpha are pinned identical in the two runs so the only thing
+    /// that differs is the depth.
+    #[test]
+    fn the_back_of_the_sky_is_out_of_focus() {
+        fn measure(s: &FxState) -> (usize, usize) {
+            let mut surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 40, 40)
+                .unwrap();
+            {
+                let cr = gtk::cairo::Context::new(&surf).unwrap();
+                s.paint(&cr, 40.0, 40.0);
+            }
+            surf.flush();
+            let stride = surf.stride() as usize;
+            let d = surf.data().unwrap().to_vec();
+            let a = |x: usize, y: usize| d[y * stride + x * 4 + 3] as usize;
+            let mut inked = 0usize;
+            let mut edges = 0usize;
+            for y in 0..40 {
+                for x in 0..40 {
+                    if a(x, y) > 90 {
+                        inked += 1;
+                    }
+                    // both neighbours already lit, so this is structure and
+                    // not the edge of the glow
+                    if x + 1 < 40 && a(x, y) > 90 && a(x + 1, y) > 90 {
+                        edges += (a(x + 1, y) as i64 - a(x, y) as i64).unsigned_abs() as usize;
+                    }
+                }
+            }
+            (inked, edges)
+        }
+        let one = |z: f64| {
+            let mut s = state(Effect::Snow);
+            s.particles = vec![Particle {
+                x: 0.5,
+                y: 0.5,
+                vx: 0.0,
+                vy: 0.0,
+                size: FLAKE_R[2],
+                alpha: 1.0,
+                phase: 0.0,
+                drift: 0.0,
+                z,
+            }];
+            s.seeded = true;
+            s.wind = 0.0;
+            s.wind_target = 0.0;
+            measure(&s)
+        };
+        let (near_ink, near_edges) = one(0.0);
+        let (far_ink, far_edges) = one(0.9);
+        // both layers must paint something, or the comparison is vacuous
+        assert!(near_ink > 20, "the near flake painted nothing: {near_ink}");
+        assert!(far_ink > 20, "the far flake vanished: {far_ink}");
+        assert!(
+            far_edges * 2 < near_edges,
+            "the far flake is not out of focus: {near_edges} units of edge against {far_edges}"
+        );
+    }
+
+    /// A rule nobody follows is a rule that will be broken. If the seeder
+    /// stopped producing big flakes the blurred tier would be dead code and
+    /// the sky would be one uniform layer of dots again, which is the exact
+    /// flatness the whole change set out to remove.
+    #[test]
+    fn a_real_snowfall_uses_the_whole_atlas() {
+        let mut s = state(Effect::Snow);
+        s.seed();
+        let mut rows = [0usize; 3];
+        for p in &s.particles {
+            rows[flake_row(p.size)] += 1;
+        }
+        for (row, n) in rows.iter().enumerate() {
+            assert!(*n > 6, "tier {row} of the atlas is dead code: {n} flakes");
+        }
+        // and the depth agrees with the size: the biggest flakes are the ones
+        // nearest the window, or the parallax is lying
+        let big_z: f64 = s
+            .particles
+            .iter()
+            .filter(|p| flake_row(p.size) == 2)
+            .map(|p| p.z)
+            .sum::<f64>()
+            / s.particles.iter().filter(|p| flake_row(p.size) == 2).count() as f64;
+        let small_z: f64 = s
+            .particles
+            .iter()
+            .filter(|p| flake_row(p.size) == 0)
+            .map(|p| p.z)
+            .sum::<f64>()
+            / s.particles.iter().filter(|p| flake_row(p.size) == 0).count() as f64;
+        assert!(
+            big_z < small_z,
+            "the big flakes are further away than the small ones: {big_z:.2} vs {small_z:.2}"
+        );
+    }
+
+    /// Flakes are light, and the field knows it: the city's wind carries the
+    /// whole sky sideways. Tested on the falling drops only, because a flake
+    /// that recycles at the bottom is re-seeded somewhere else entirely.
+    #[test]
+    fn snow_drifts_with_the_wind() {
+        let mut s = state(Effect::Snow);
+        s.seed();
+        s.wind = 0.9;
+        let was: Vec<(f64, f64)> = s.particles.iter().map(|p| (p.x, p.y)).collect();
+        for _ in 0..10 {
+            s.advance(0.01);
+        }
+        let fell: Vec<f64> = s
+            .particles
+            .iter()
+            .zip(&was)
+            .filter(|(p, (_, y))| p.y > *y)
+            .map(|(p, (x, _))| p.x - x)
+            .collect();
+        let mean = fell.iter().sum::<f64>() / fell.len() as f64;
+        assert!(
+            mean > 0.002,
+            "a wind to the right must carry the flakes right: {mean:.5} over {} flakes",
+            fell.len()
+        );
+    }
+
+    /// An updraft may hold a flake back, never turn it upwards: a field of
+    /// flakes rising into the cloud is the tell that nobody checked for.
+    #[test]
+    fn snow_never_falls_upwards() {
+        let mut s = state(Effect::Snow);
+        s.seed();
+        s.wind_target = -0.6;
+        for _ in 0..3_000 {
+            let was: Vec<f64> = s.particles.iter().map(|p| p.y).collect();
+            s.advance(0.033); // 100 s of sky: every updraft gets its turn
+            for (p, y) in s.particles.iter().zip(&was) {
+                assert!(
+                    p.y >= *y || p.y < 0.0,
+                    "a flake rose from {y:.3} to {:.3} without recycling",
+                    p.y
+                );
+            }
+        }
+        assert!(
+            s.particles.iter().all(|p| p.y < 1.1),
+            "and snow escaped the window"
+        );
     }
 
     /// Coverage floor, measured in this harness: the old rain — fixed 0.16

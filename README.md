@@ -180,6 +180,13 @@ share of the window it paints:
 [fx] Rain particles=260 seeded=true animated=true mapped=true t=1.27 lit=4508/120000
 ```
 
+To see a field rather than count it — the only way to notice a sprite that
+paints plenty of pixels and looks wrong — add `WEATHER_TEST_SHOT=1`. After four
+seconds the app writes the field as it is really being painted, over a dark
+gradient, into the app's cache directory as `shot.ppm`, with a `shot.txt` beside
+it recording the effect, its intensity, the wind it is leaning in and the window
+size that produced it.
+
 Other hooks, same style: `WEATHER_TEST_DETAIL=<kind>` opens a card's detail
 dialog at startup, `WEATHER_TEST_UNIT=<celsius|fahrenheit>` switches units and
 prints the menu's action state, `WEATHER_TEST_SELECT=<location-id>` jumps to a
