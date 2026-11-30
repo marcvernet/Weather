@@ -145,9 +145,10 @@ flatpak run --devel --share=network --command=bash \
 The animated sky is the only thing that runs continuously, so it is kept as
 cheap as possible:
 
-* Clouds and fog blit one pre-rendered puff sprite instead of evaluating a
-  radial gradient per pixel on every frame — a ~5x CPU saving on those
-  conditions.
+* Clouds and fog are pre-rendered tiles of noise, scrolled like a wallpaper:
+  the shape, shading and fades are computed once, before the first frame, and
+  a cloud repaint is a handful of blits. No per-pixel work happens in a frame,
+  anywhere.
 * Each effect repaints only as fast as it needs to: 30 fps for rain and
   thunder, 20 fps for snow, 15 fps for clouds and fog, 10 fps for the star
   twinkle. Every repaint is a full-window render, so an idle frame is worth
