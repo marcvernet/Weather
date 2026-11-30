@@ -1927,8 +1927,9 @@ impl WeatherWindow {
             let sc = hourly_scroll.clone();
             on.connect_clicked(move |_| scroll_strip(&sc, 1.0));
         }
-        // …and each is only live where there is somewhere to go: rebuilt for
-        // a new mode, or scrolled to either end, it falls back.
+        // …and an arrow is drawn only where there is somewhere to go: at the
+        // first hour the left one is simply not there, at the last the right
+        // one, and neither at all when the hours fit.
         {
             let a = hourly_scroll.hadjustment();
             let (s, b2, o2) = (hourly_scroll.clone(), back.clone(), on.clone());
@@ -3398,19 +3399,16 @@ fn scroll_strip(scroll: &gtk::ScrolledWindow, dir: f64) {
     a.set_value((a.value() + page * 0.8 * dir).clamp(0.0, room));
 }
 
-/// Whether either arrow has somewhere to go. At the ends of the strip, and
-/// whenever the hours all fit without scrolling, they fall back.
+/// Which arrows have somewhere to go. An arrow that would scroll nothing is
+/// not dimmed, it is simply not there: at the first hour the left one is
+/// gone, at the last the right one, and when the hours all fit without
+/// scrolling, both are.
 fn sync_arrows(scroll: &gtk::ScrolledWindow, back: &gtk::Button, on: &gtk::Button) {
     let a = scroll.hadjustment();
     let page = a.page_size().max(1.0);
     let room = (a.upper() - page).max(0.0);
-    // When the hours all fit with nothing to scroll, the arrows have no job
-    // at all and are put away entirely, rather than sitting there dimmed.
-    let fits = room <= 0.5;
-    back.set_visible(!fits);
-    on.set_visible(!fits);
-    back.set_sensitive(a.value() > 0.5);
-    on.set_sensitive(room > 0.5 && a.value() < room - 0.5);
+    back.set_visible(a.value() > 0.5);
+    on.set_visible(room > 0.5 && a.value() < room - 0.5);
 }
 
 /// The name of a half, inside a card that holds two. The card's own title is
@@ -4828,20 +4826,29 @@ mod tests {
             scroll_strip(&scroll, -1.0);
         }
         assert_eq!(a.value(), 0.0, "should rest at the start, not before it");
-        // With room to go an arrow is live; at either end, it falls back.
+        // With room to go an arrow is shown; where it would scroll nothing,
+        // it is not there at all — dimmed is still in the way.
         let back = strip_arrow("/com/github/marcvernet/Weather/icons/scroll-left.svg", "back");
         let on = strip_arrow("/com/github/marcvernet/Weather/icons/scroll-right.svg", "on");
         a.set_value(400.0);
         sync_arrows(&scroll, &back, &on);
-        assert!(back.is_sensitive() && on.is_sensitive());
+        assert!(back.is_visible() && on.is_visible());
         a.set_value(0.0);
         sync_arrows(&scroll, &back, &on);
-        assert!(!back.is_sensitive(), "no earlier hours to reach");
-        assert!(on.is_sensitive());
+        assert!(!back.is_visible(), "no earlier hours to reach");
+        assert!(on.is_visible());
         a.set_value(800.0);
         sync_arrows(&scroll, &back, &on);
-        assert!(back.is_sensitive());
-        assert!(!on.is_sensitive(), "no later hours to reach");
+        assert!(back.is_visible());
+        assert!(!on.is_visible(), "no later hours to reach");
+        // And when the hours all fit without scrolling, neither is.
+        a.set_value(0.0);
+        a.set_upper(400.0);
+        sync_arrows(&scroll, &back, &on);
+        assert!(!back.is_visible() && !on.is_visible(), "nothing to scroll");
+        a.set_upper(1200.0);
+        sync_arrows(&scroll, &back, &on);
+        assert!(on.is_visible(), "and back again when there is");
     }
 
     /// The alert counts down, says the thing is happening, then stops saying

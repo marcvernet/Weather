@@ -348,9 +348,6 @@ spinner {
 .strip-arrow:hover {
   background: rgba(9, 15, 23, 0.8);
 }
-.strip-arrow:disabled {
-  -gtk-icon-effect: dim;
-}
 .weather-card.strip-arrows .strip-arrow {
   opacity: 1;
 }
