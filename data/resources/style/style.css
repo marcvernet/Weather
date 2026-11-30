@@ -110,6 +110,16 @@ flowbox flowboxchild.clickable-card:hover .weather-card {
   font-weight: 700;
   color: rgba(255, 255, 255, 0.82);
 }
+/* The name of a half inside a card that holds two: the same face as the
+   card's own title, one step dimmer and smaller, so it reads as a sub-heading
+   under it and never competes with the numbers. */
+.weather-card label.card-section {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.62);
+}
 .card-value {
   font-size: 26px;
   font-weight: 500;

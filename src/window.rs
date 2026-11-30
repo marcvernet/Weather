@@ -1898,11 +1898,19 @@ impl WeatherWindow {
         // No margins of its own: `inner` already keeps the page column at a
         // uniform inset, and cards that add their own drift out of line
         // with the labels above them and the detail cards below.
-        let forecast_card = glass_box(&["weather-card"], 10);
+        let forecast_card = glass_box(&["weather-card"], 8);
         forecast_card.set_hexpand(true);
         forecast_card.append(&head);
-        forecast_card.append(&hourly_scroll);
-        forecast_card.append(&precip_note);
+        // One title over two halves, and each half says what its time is
+        // measured in: the hours, and the ten days.
+        let hourly_half = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        hourly_half.append(&section_caption("Hourly"));
+        hourly_half.append(&hourly_scroll);
+        hourly_half.append(&precip_note);
+        forecast_card.append(&hourly_half);
         // The hours above, the ten days below, one card between them.
         forecast_card.append(
             &gtk::Separator::builder()
@@ -2195,8 +2203,14 @@ impl WeatherWindow {
         });
         *self.daily_rebuild.borrow_mut() = Some(Rc::clone(&daily_rebuild));
         daily_rebuild();
-        forecast_card.append(&daily_rows);
-        forecast_card.append(&daily_note);
+        let daily_half = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        daily_half.append(&section_caption("10-Day Forecast"));
+        daily_half.append(&daily_rows);
+        daily_half.append(&daily_note);
+        forecast_card.append(&daily_half);
         inner.append(&forecast_card);
 
         // ----- detail cards -----
@@ -3289,6 +3303,16 @@ fn alert_banner(a: &Alert, said_at: &str, offset: i64, notes: &[String]) -> gtk:
         glib::ControlFlow::Continue
     });
     bar
+}
+
+/// The name of a half, inside a card that holds two. The card's own title is
+/// the data on show, so these only have to say which span of time is which.
+fn section_caption(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .css_classes(["card-section"])
+        .xalign(0.0)
+        .build()
 }
 
 fn centered_label(text: &str, classes: &[&str]) -> gtk::Label {
