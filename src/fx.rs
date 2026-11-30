@@ -567,6 +567,7 @@ fn make_sheet(
     lo: f64,
     hi: f64,
     base: f64,
+    cool: bool,
 ) -> gtk::cairo::ImageSurface {
     let field = fbm_field(seed);
     // Summed value noise never reaches 0 or 1 — five octaves of smooth
@@ -610,9 +611,19 @@ fn make_sheet(
             // The rim term survives the darkening, which is the whole trick
             // — Apple's thunderheads are dark *and* three-dimensional, and a
             // sheet painted uniformly grey is neither.
-            buf[p] = (base * 0.92 * shade * a * 255.0) as u8; // B
-            buf[p + 1] = (base * 0.95 * shade * a * 255.0) as u8; // G
-            buf[p + 2] = (base * shade * a * 255.0) as u8; // R
+            // Daylight cloud is warm-white; night cloud is cool-grey, and
+            // the difference matters more than it sounds — the same warm mix
+            // read at a fifth the brightness is paper on navy, which is how
+            // the night deck got called too bright. Lit by no sun, cloud at
+            // night is a breath of the moon's colour and not much else.
+            let (r, g, b) = if cool {
+                (0.86, 0.94, 1.0)
+            } else {
+                (1.0, 0.95, 0.92)
+            };
+            buf[p] = (base * b * shade * a * 255.0) as u8;
+            buf[p + 1] = (base * g * shade * a * 255.0) as u8;
+            buf[p + 2] = (base * r * shade * a * 255.0) as u8;
             buf[p + 3] = (a * 255.0) as u8;
         }
     }
@@ -635,6 +646,7 @@ fn make_pool(
     lo: f64,
     hi: f64,
     base: f64,
+    cool: bool,
 ) -> [gtk::cairo::ImageSurface; TILE_POOL] {
     std::array::from_fn(|i| {
         make_sheet(
@@ -643,6 +655,7 @@ fn make_pool(
             lo,
             hi,
             base,
+            cool,
         )
     })
 }
@@ -672,6 +685,20 @@ const STORM_LO: f64 = 0.34;
 const STORM_HI: f64 = 0.66;
 const DECK_SEED: u64 = 0x5EED_C10D_5EED_C10D;
 
+/// How each weather's sheets are baked, per half of the day — the single
+/// place those numbers live, so a test can measure the very sheets the deck
+/// paints with rather than copies that were tuned by hand and have drifted.
+fn deck_spec(effect: Effect, night: bool) -> (Edge, f64, f64, f64, bool) {
+    match (effect, night) {
+        (Effect::Fog, true) => (Edge::Veil, FOG_LO, FOG_HI, 0.50, true),
+        (Effect::Fog, false) => (Edge::Veil, FOG_LO, FOG_HI, 0.92, false),
+        // shared: a thunderhead is already charcoal, day or night
+        (Effect::Thunder, _) => (Edge::Bank, STORM_LO, STORM_HI, 0.52, false),
+        (_, true) => (Edge::Bank, CLOUD_LO, CLOUD_HI, 0.44, true),
+        (_, false) => (Edge::Bank, CLOUD_LO, CLOUD_HI, 0.95, false),
+    }
+}
+
 /// One band of the deck: a sheet of baked noise at a height, scrolling.
 struct Bank {
     /// scrolled position, in tile widths, wrapped to `0..1`. The tile wraps,
@@ -697,7 +724,9 @@ struct Bank {
 #[derive(Default)]
 struct Sheets {
     banks: Option<[gtk::cairo::ImageSurface; TILE_POOL]>,
+    nights: Option<[gtk::cairo::ImageSurface; TILE_POOL]>,
     veils: Option<[gtk::cairo::ImageSurface; TILE_POOL]>,
+    veils_night: Option<[gtk::cairo::ImageSurface; TILE_POOL]>,
     storms: Option<[gtk::cairo::ImageSurface; TILE_POOL]>,
 }
 
@@ -1331,19 +1360,22 @@ impl FxState {
     /// cheaper than the twenty-six radial gradients it replaced.
     fn paint_deck(&self, cr: &gtk::cairo::Context, w: f64, h: f64, lit: f64) {
         let mut sheets = self.sheets.borrow_mut();
-        let pool = if self.effect == Effect::Fog {
-            sheets
-                .veils
-                .get_or_insert_with(|| make_pool(Edge::Veil, FOG_LO, FOG_HI, 0.92))
-        } else if self.effect == Effect::Thunder {
-            sheets
-                .storms
-                .get_or_insert_with(|| make_pool(Edge::Bank, STORM_LO, STORM_HI, 0.52))
-        } else {
-            sheets
-                .banks
-                .get_or_insert_with(|| make_pool(Edge::Bank, CLOUD_LO, CLOUD_HI, 0.95))
+        // Day and night wear different sheets. The same near-white sprite at
+        // a fifth the brightness is not night cloud — it is daylight cloud
+        // seen through a dimmer, still warm and still too bright against a
+        // navy sky, which is what the eye complained about. Night sheets are
+        // baked dark and cool, lit by no sun: cloud at night barely knows it
+        // is there. (The storm pool is shared: a thunderhead is already
+        // charcoal, day or night.)
+        let (edge, lo, hi, base, cool) = deck_spec(self.effect, self.night);
+        let slot = match (self.effect, self.night) {
+            (Effect::Fog, true) => &mut sheets.veils_night,
+            (Effect::Fog, false) => &mut sheets.veils,
+            (Effect::Thunder, _) => &mut sheets.storms,
+            (_, true) => &mut sheets.nights,
+            (_, false) => &mut sheets.banks,
         };
+        let pool = slot.get_or_insert_with(|| make_pool(edge, lo, hi, base, cool));
         let tn = pool[0].width() as f64;
         if self.effect == Effect::Fog {
             // Fog is a layer, not a crowd: its density has to be a single
@@ -1355,9 +1387,18 @@ impl FxState {
             // the noise bands above it are only there to make the surface
             // uneven. A seam in the faint part is one nobody can see.
             let g = gtk::cairo::LinearGradient::new(0.0, h * 0.22, 0.0, h);
-            let _ = g.add_color_stop_rgba(0.0, 0.78, 0.82, 0.88, 0.0);
-            let _ = g.add_color_stop_rgba(0.55, 0.80, 0.84, 0.90, 0.16);
-            let _ = g.add_color_stop_rgba(1.0, 0.84, 0.87, 0.92, 0.34);
+            if self.night {
+                // The wash is the dense part of fog, so the day's white
+                // needs darkening here as much as in the sheets — a dim
+                // sheet over a white wash is still a white fog.
+                let _ = g.add_color_stop_rgba(0.0, 0.30, 0.35, 0.46, 0.0);
+                let _ = g.add_color_stop_rgba(0.55, 0.33, 0.38, 0.50, 0.22);
+                let _ = g.add_color_stop_rgba(1.0, 0.38, 0.43, 0.55, 0.42);
+            } else {
+                let _ = g.add_color_stop_rgba(0.0, 0.78, 0.82, 0.88, 0.0);
+                let _ = g.add_color_stop_rgba(0.55, 0.80, 0.84, 0.90, 0.16);
+                let _ = g.add_color_stop_rgba(1.0, 0.84, 0.87, 0.92, 0.34);
+            }
             cr.set_source(&g).expect("fog wash");
             let _ = cr.paint();
         }
@@ -2155,12 +2196,66 @@ mod tests {
     #[test]
     fn generating_the_deck_is_a_one_off_cost() {
         let t = std::time::Instant::now();
-        let pool = make_pool(Edge::Bank, CLOUD_LO, CLOUD_HI, 0.95);
+        let pool = make_pool(Edge::Bank, CLOUD_LO, CLOUD_HI, 0.95, false);
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         for p in pool.iter() {
             assert!(p.width() > 0, "a sheet that never got built");
         }
         assert!(ms < 400.0, "generating four sheets took {ms:.0} ms");
+    }
+
+    /// The night sky is a navy gradient; a daylight sheet over it is paper
+    /// on ink — bright, warm and wrong, which is exactly what this was
+    /// before it was fixed. So: the night sheets are measured, not admired.
+    /// Their lit pixels must sit at well under half the day's brightness,
+    /// and they must be cool (more blue than red) where day cloud is warm —
+    /// dimming alone left the old warm mix reading as a lit sheet.
+    #[test]
+    fn the_night_deck_is_dark_and_cool() {
+        let census = |effect: Effect, night: bool| -> (f64, f64, f64) {
+            let (edge, lo, hi, base, cool) = deck_spec(effect, night);
+            let mut sheet = make_sheet(edge, DECK_SEED, lo, hi, base, cool);
+            let d = sheet.data().expect("pixels");
+            let (mut lum, mut r, mut b, mut n) = (0.0, 0.0, 0.0, 0);
+            for px in d.chunks_exact(4) {
+                let a = px[3] as usize;
+                if a > 40 {
+                    // premultiplied bytes, so un-premultiply before asking
+                    // how bright the cloud itself is
+                    lum += (px[0] as f64 + px[1] as f64 + px[2] as f64)
+                        / 3.0
+                        * 255.0
+                        / a as f64;
+                    r += px[2] as f64 * 255.0 / a as f64;
+                    b += px[0] as f64 * 255.0 / a as f64;
+                    n += 1;
+                }
+            }
+            let n = n.max(1) as f64;
+            (lum / n, r / n, b / n)
+        };
+        let (day_l, day_r, day_b) = census(Effect::Clouds, false);
+        let (night_l, night_r, night_b) = census(Effect::Clouds, true);
+        assert!(
+            night_l < day_l * 0.6,
+            "night cloud measures {night_l:.0} against the day's {day_l:.0}"
+        );
+        assert!(
+            night_b > night_r,
+            "night cloud is warm: r {night_r:.0} vs b {night_b:.0}"
+        );
+        assert!(
+            day_r > day_b,
+            "day cloud should stay sunlit-warm: r {day_r:.0} vs b {day_b:.0}"
+        );
+        // fog gets the same verdict, being the whitest of them
+        let (f_day, _, _) = census(Effect::Fog, false);
+        let (f_night, f_r, f_b) = census(Effect::Fog, true);
+        assert!(
+            f_night < f_day * 0.6,
+            "night fog measures {f_night:.0} against the day's {f_day:.0}"
+        );
+        assert!(f_b > f_r, "night fog is warm: r {f_r:.0} vs b {f_b:.0}");
     }
 
     /// The same field, thresholded two ways, has to give two weathers, not
@@ -2169,7 +2264,7 @@ mod tests {
     #[test]
     fn cloud_is_broken_and_fog_is_not() {
         let open_share = |edge, lo, hi, base| {
-            let mut sheet = make_sheet(edge, DECK_SEED, lo, hi, base);
+            let mut sheet = make_sheet(edge, DECK_SEED, lo, hi, base, false);
             let d = sheet.data().expect("pixels");
             (0..d.len() / 4)
                 .filter(|i| d[i * 4 + 3] < 8)
@@ -2700,6 +2795,7 @@ mod tests {
         let lean = rain_lean(0.5, 0.5, s.wind_now());
         assert!(lean > 0.1 && lean <= 0.3, "drawn the way it fell: {lean}");
     }
+
 
 
     /// Coverage floors for snow, measured in this harness. The old field —
