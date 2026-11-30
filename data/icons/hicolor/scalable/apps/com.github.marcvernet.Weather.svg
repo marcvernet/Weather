@@ -6,8 +6,16 @@
 
      How it is put together:
 
+     * The field is full-bleed; the sun and cloud are not. They are drawn at
+       85% inside a group, which leaves about a tenth of the tile clear on
+       every side — an icon whose ink runs to the edge reads as an accident
+       rather than a design, and it has nowhere to breathe against the
+       wallpaper. The centre of the ink (x 4→124, y 19.5→109.2 in the
+       artwork's own numbers) is put on the centre of the tile, so the clear
+       margin is even: 13 px at the sides, 26 above and below.
      * Gradients are in user space, so a lobe is graded with the whole cloud
-       and not with itself. Graded per shape, a lobe reads as a bubble.
+       and not with itself. Graded per shape, a lobe reads as a bubble. They
+       ride inside the group with the shapes they grade, and stay aligned.
      * The sun's outline is a disc offset to the lower right, drawn under the
        sun itself: the light is above and to the left of it, so only its shade
        side shows.
@@ -97,31 +105,37 @@
 
   <rect width="128" height="128" rx="26" fill="url(#sky)"/>
 
-  <!-- The sun: the shade side under the disc, offset to where the light is
-     not. -->
-  <circle cx="94.8" cy="48.5" r="28.8" fill="#c9850b"/>
-  <circle cx="95.65" cy="48.05" r="28.35" fill="#1758cd"/>
-  <circle cx="95" cy="47.5" r="28" fill="url(#sun)"/>
+  <!-- The artwork, at 85% and centred on the tile. See the note above: the
+       field goes to the edge of the icon, the sun and cloud deliberately do
+       not. The numbers below are the artwork's own; this group is what puts
+       them on the tile. -->
+  <g transform="translate(9.6 9.3) scale(0.85)">
+    <!-- The sun: the shade side under the disc, offset to where the light is
+         not. -->
+    <circle cx="94.8" cy="48.5" r="28.8" fill="#c9850b"/>
+    <circle cx="95.65" cy="48.05" r="28.35" fill="#1758cd"/>
+    <circle cx="95" cy="47.5" r="28" fill="url(#sun)"/>
 
-  <!-- The cloud: its shadow on the field, a shade line where it meets the
-     field, its body, the sun through it, and the light along its edge. -->
-  <g transform="translate(-0.6 1.4)" fill="#16509f" opacity="0.30" filter="url(#cast)">
-    <circle cx="49.5" cy="63.6" r="29.8"/>
-    <circle cx="83.6" cy="80.8" r="27.4"/>
-    <circle cx="26" cy="87" r="22"/>
-    <rect x="6.4" y="71.5" width="97.6" height="37.7" rx="18.8"/>
-  </g>
-  <g fill="url(#body)">
-    <circle cx="49.5" cy="63.6" r="29.8"/>
-    <circle cx="83.6" cy="80.8" r="27.4"/>
-    <circle cx="26" cy="87" r="22"/>
-    <rect x="6.4" y="71.5" width="97.6" height="37.7" rx="18.8"/>
-  </g>
-  <g clip-path="url(#cloud)">
-    <circle cx="94.8" cy="47.5" r="40" fill="url(#glow)"/>
-  </g>
-  <g clip-path="url(#cloud)" mask="url(#lit-edge)">
-    <rect width="128" height="128" fill="url(#rim-top)"/>
-    <rect width="128" height="128" fill="url(#rim-bottom)"/>
+    <!-- The cloud: its shadow on the field, a shade line where it meets the
+         field, its body, the sun through it, and the light along its edge. -->
+    <g transform="translate(-0.6 1.4)" fill="#16509f" opacity="0.30" filter="url(#cast)">
+      <circle cx="49.5" cy="63.6" r="29.8"/>
+      <circle cx="83.6" cy="80.8" r="27.4"/>
+      <circle cx="26" cy="87" r="22"/>
+      <rect x="6.4" y="71.5" width="97.6" height="37.7" rx="18.8"/>
+    </g>
+    <g fill="url(#body)">
+      <circle cx="49.5" cy="63.6" r="29.8"/>
+      <circle cx="83.6" cy="80.8" r="27.4"/>
+      <circle cx="26" cy="87" r="22"/>
+      <rect x="6.4" y="71.5" width="97.6" height="37.7" rx="18.8"/>
+    </g>
+    <g clip-path="url(#cloud)">
+      <circle cx="94.8" cy="47.5" r="40" fill="url(#glow)"/>
+    </g>
+    <g clip-path="url(#cloud)" mask="url(#lit-edge)">
+      <rect width="128" height="128" fill="url(#rim-top)"/>
+      <rect width="128" height="128" fill="url(#rim-bottom)"/>
+    </g>
   </g>
 </svg>
