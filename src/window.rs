@@ -1686,6 +1686,7 @@ impl WeatherWindow {
             .vscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_width(true)
             .propagate_natural_height(true)
+            .css_classes(["hourly-scroll"])
             .build();
         let hourly_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -1895,11 +1896,80 @@ impl WeatherWindow {
         );
         rebuild();
         hourly_scroll.set_child(Some(&hourly_box));
+
+        // ----- the strip's arrows -----
+        // A scrollbar across the foot of a card is a clumsy permanent
+        // fixture, and the hours scroll with the wheel or a swipe anyway.
+        // Two chevrons do the same work; they belong to the pointer, and are
+        // only shown while it is over the card (see the motion controller
+        // where the card is assembled).
+        let strip_overlay = gtk::Overlay::new();
+        strip_overlay.set_child(Some(&hourly_scroll));
+        let back = strip_arrow(
+            "/com/github/marcvernet/Weather/icons/scroll-left.svg",
+            "Earlier hours",
+        );
+        back.set_halign(gtk::Align::Start);
+        back.set_can_target(false);
+        let on = strip_arrow(
+            "/com/github/marcvernet/Weather/icons/scroll-right.svg",
+            "Later hours",
+        );
+        on.set_halign(gtk::Align::End);
+        on.set_can_target(false);
+        strip_overlay.add_overlay(&back);
+        strip_overlay.add_overlay(&on);
+        {
+            let sc = hourly_scroll.clone();
+            back.connect_clicked(move |_| scroll_strip(&sc, -1.0));
+        }
+        {
+            let sc = hourly_scroll.clone();
+            on.connect_clicked(move |_| scroll_strip(&sc, 1.0));
+        }
+        // …and each is only live where there is somewhere to go: rebuilt for
+        // a new mode, or scrolled to either end, it falls back.
+        {
+            let a = hourly_scroll.hadjustment();
+            let (s, b2, o2) = (hourly_scroll.clone(), back.clone(), on.clone());
+            a.connect_value_changed(move |_| sync_arrows(&s, &b2, &o2));
+            let (s, b2, o2) = (hourly_scroll.clone(), back.clone(), on.clone());
+            a.connect_changed(move |_| sync_arrows(&s, &b2, &o2));
+        }
         // No margins of its own: `inner` already keeps the page column at a
         // uniform inset, and cards that add their own drift out of line
         // with the labels above them and the detail cards below.
         let forecast_card = glass_box(&["weather-card"], 8);
         forecast_card.set_hexpand(true);
+        // Over the card, the arrows fade in; the moment the pointer leaves,
+        // they are put away again — and while they are invisible they take no
+        // clicks either, so an arrow the eye cannot see cannot be pressed.
+        let hover = gtk::EventControllerMotion::new();
+        {
+            let (card, b, o, sc) = (
+                forecast_card.clone(),
+                back.clone(),
+                on.clone(),
+                hourly_scroll.clone(),
+            );
+            hover.connect_motion(move |_, _, _| {
+                if !card.has_css_class("strip-arrows") {
+                    card.add_css_class("strip-arrows");
+                    b.set_can_target(true);
+                    o.set_can_target(true);
+                    sync_arrows(&sc, &b, &o);
+                }
+            });
+        }
+        {
+            let (card, b, o) = (forecast_card.clone(), back.clone(), on.clone());
+            hover.connect_leave(move |_| {
+                card.remove_css_class("strip-arrows");
+                b.set_can_target(false);
+                o.set_can_target(false);
+            });
+        }
+        forecast_card.add_controller(hover);
         forecast_card.append(&head);
         // One title over two halves, and each half says what its time is
         // measured in: the hours, and the ten days.
@@ -1908,7 +1978,7 @@ impl WeatherWindow {
             .spacing(4)
             .build();
         hourly_half.append(&section_caption("Hourly"));
-        hourly_half.append(&hourly_scroll);
+        hourly_half.append(&strip_overlay);
         hourly_half.append(&precip_note);
         forecast_card.append(&hourly_half);
         // The hours above, the ten days below, one card between them.
@@ -3305,6 +3375,44 @@ fn alert_banner(a: &Alert, said_at: &str, offset: i64, notes: &[String]) -> gtk:
     bar
 }
 
+/// One of the hour strip's two arrows: a chevron on dark glass, parked over
+/// the edge of the hours and faded in only while the pointer is over the card.
+fn strip_arrow(res: &str, tip: &str) -> gtk::Button {
+    let b = gtk::Button::builder()
+        .css_classes(["strip-arrow"])
+        .tooltip_text(tip)
+        .valign(gtk::Align::Center)
+        .build();
+    let img = gtk::Image::from_resource(res);
+    img.set_pixel_size(16);
+    b.set_child(Some(&img));
+    b
+}
+
+/// Scroll the hour strip by most of a screenful, in the direction asked for:
+/// -1 back through the hours, +1 on towards the ones still to come.
+fn scroll_strip(scroll: &gtk::ScrolledWindow, dir: f64) {
+    let a = scroll.hadjustment();
+    let page = a.page_size().max(1.0);
+    let room = (a.upper() - page).max(0.0);
+    a.set_value((a.value() + page * 0.8 * dir).clamp(0.0, room));
+}
+
+/// Whether either arrow has somewhere to go. At the ends of the strip, and
+/// whenever the hours all fit without scrolling, they fall back.
+fn sync_arrows(scroll: &gtk::ScrolledWindow, back: &gtk::Button, on: &gtk::Button) {
+    let a = scroll.hadjustment();
+    let page = a.page_size().max(1.0);
+    let room = (a.upper() - page).max(0.0);
+    // When the hours all fit with nothing to scroll, the arrows have no job
+    // at all and are put away entirely, rather than sitting there dimmed.
+    let fits = room <= 0.5;
+    back.set_visible(!fits);
+    on.set_visible(!fits);
+    back.set_sensitive(a.value() > 0.5);
+    on.set_sensitive(room > 0.5 && a.value() < room - 0.5);
+}
+
 /// The name of a half, inside a card that holds two. The card's own title is
 /// the data on show, so these only have to say which span of time is which.
 fn section_caption(text: &str) -> gtk::Label {
@@ -4615,8 +4723,8 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
 mod tests {
     use super::{
         alert_banner, alert_meta, alert_text, days_to_full, j2000_days, moon_geometry_at,
-        now_falling, paint_moon_disc, phase_at, phase_name, shade_night_side, Alert, AlertPhase,
-        Now,
+        now_falling, paint_moon_disc, phase_at, phase_name, scroll_strip, shade_night_side,
+        strip_arrow, sync_arrows, Alert, AlertPhase, Now,
     };
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -4688,6 +4796,52 @@ mod tests {
         assert!(matches!(now_falling(0.0, 3, 0.0), Now::Dry));
         assert!(matches!(now_falling(0.0, 45, 0.0), Now::Dry));
         assert!(matches!(now_falling(0.0, 48, 0.0), Now::Dry));
+    }
+
+    /// An arrow scrolls the strip by most a screenful and stops dead at
+    /// either end of it — it never runs off past the first or last hour.
+    #[test]
+    fn the_strip_arrows_stop_at_both_ends() {
+        if !gtk_up() {
+            return;
+        }
+        use gtk::prelude::{AdjustmentExt, WidgetExt};
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Always)
+            .build();
+        let a = scroll.hadjustment();
+        a.set_lower(0.0);
+        a.set_upper(1200.0);
+        a.set_page_size(400.0);
+        a.set_value(0.0);
+        scroll_strip(&scroll, 1.0);
+        assert!(a.value() > 300.0 && a.value() <= 800.0, "{}", a.value());
+        for _ in 0..8 {
+            scroll_strip(&scroll, 1.0);
+        }
+        assert!(
+            (a.value() - 800.0).abs() < 1.0,
+            "should rest at the end, not past it: {}",
+            a.value()
+        );
+        for _ in 0..12 {
+            scroll_strip(&scroll, -1.0);
+        }
+        assert_eq!(a.value(), 0.0, "should rest at the start, not before it");
+        // With room to go an arrow is live; at either end, it falls back.
+        let back = strip_arrow("/com/github/marcvernet/Weather/icons/scroll-left.svg", "back");
+        let on = strip_arrow("/com/github/marcvernet/Weather/icons/scroll-right.svg", "on");
+        a.set_value(400.0);
+        sync_arrows(&scroll, &back, &on);
+        assert!(back.is_sensitive() && on.is_sensitive());
+        a.set_value(0.0);
+        sync_arrows(&scroll, &back, &on);
+        assert!(!back.is_sensitive(), "no earlier hours to reach");
+        assert!(on.is_sensitive());
+        a.set_value(800.0);
+        sync_arrows(&scroll, &back, &on);
+        assert!(back.is_sensitive());
+        assert!(!on.is_sensitive(), "no later hours to reach");
     }
 
     /// The alert counts down, says the thing is happening, then stops saying

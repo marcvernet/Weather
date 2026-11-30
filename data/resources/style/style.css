@@ -324,6 +324,36 @@ spinner {
 .hourly-note {
   margin-top: 2px;
 }
+/* The hour strip scrolls by wheel, swipe or arrow, so its scrollbar keeps
+   out of the way: no bar across the foot of the card all day. */
+.hourly-scroll scrollbar {
+  opacity: 0;
+}
+/* The strip's arrows: dark glass chevrons over the edges of the hours, seen
+   only while the pointer is over the card (the class arrives with the
+   motion controller). */
+.strip-arrow {
+  opacity: 0;
+  transition: opacity 180ms ease;
+  min-width: 0;
+  min-height: 0;
+  margin: 0 8px;
+  padding: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+  background: rgba(9, 15, 23, 0.62);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
+  -gtk-icon-shadow: none;
+}
+.strip-arrow:hover {
+  background: rgba(9, 15, 23, 0.8);
+}
+.strip-arrow:disabled {
+  -gtk-icon-effect: dim;
+}
+.weather-card.strip-arrows .strip-arrow {
+  opacity: 1;
+}
 
 /* GTK4 no longer styles the legacy .dim-label class, so spell it out. */
 .dim-label {
