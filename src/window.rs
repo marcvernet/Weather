@@ -404,6 +404,9 @@ pub struct WeatherWindow {
     /// the hourly auto-refresh.
     fetched: Rc<RefCell<HashMap<String, std::time::Instant>>>,
     loading: Rc<RefCell<HashSet<String>>>,
+    /// Promises already shouted about, so one incoming rain is notified
+    /// once per run rather than once per refresh.
+    notified: Rc<RefCell<HashSet<String>>>,
     /// Bumped whenever the cache is invalidated wholesale (a unit switch).
     /// Fetches started before the bump carry the old unit, so their results
     /// are dropped instead of clobbering the freshly reloaded pages.
@@ -556,6 +559,11 @@ impl WeatherWindow {
         unit_section.append(Some("° Celsius"), Some("win.unit::celsius"));
         unit_section.append(Some("° Fahrenheit"), Some("win.unit::fahrenheit"));
         menu.append_section(None, &unit_section);
+        let alert_section = gio::Menu::new();
+        let alerts_item = gio::MenuItem::new(Some("Rain Alerts"), Some("win.alerts"));
+        alerts_item.set_attribute_value("toggle-type", Some(&"checkmark".to_variant()));
+        alert_section.append_item(&alerts_item);
+        menu.append_section(None, &alert_section);
         let about_section = gio::Menu::new();
         about_section.append(Some("About Weather"), Some("app.about"));
         about_section.append(Some("Quit"), Some("app.quit"));
@@ -611,6 +619,7 @@ impl WeatherWindow {
             search_entry: search_entry.clone(),
             split,
             search_pending: Rc::new(RefCell::new(None)),
+            notified: Rc::new(RefCell::new(HashSet::new())),
             hourly_mode: Rc::new(RefCell::new(HourlyMode::Conditions)),
             daily_rebuild: Rc::new(RefCell::new(None)),
         });
@@ -735,6 +744,47 @@ impl WeatherWindow {
         });
         self.window.add_action(&locations);
 
+        // Rain alerts: the switch the metainfo promises. A SimpleAction
+        // never changes its own state, so the checkmark is set by hand —
+        // same lesson the unit radios learned.
+        let st = self.clone();
+        let alerts = gio::SimpleAction::new_stateful(
+            "alerts",
+            Some(&glib::VariantTy::BOOLEAN),
+            &st.config.borrow().notify_enabled.to_variant(),
+        );
+        let alerts_state = alerts.clone();
+        alerts.connect_activate(move |_, _| {
+            let on = !alerts_state
+                .state()
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(true);
+            alerts_state.set_state(&on.to_variant());
+            st.config.borrow_mut().notify_enabled = on;
+            st.config.borrow().save();
+            if !on {
+                st.notified.borrow_mut().clear();
+            }
+        });
+        self.window.add_action(&alerts);
+
+        // Debug hook: prove the whole notifier path from a launch, portal
+        // and all.
+        if std::env::var("WEATHER_TEST_NOTIFY").is_ok() {
+            let win = self.window.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(4_000), move || {
+                eprintln!("[test] firing a test notification");
+                if let Some(app) = win.application() {
+                    crate::notify::send(
+                        &app,
+                        "weather-test",
+                        "Rain approaching",
+                        "Test: light rain starting in 45 min  ·  from WEATHER_TEST_NOTIFY",
+                    );
+                }
+            });
+        }
+
         // App-level actions
         let win = self.window.clone();
         let about = gio::SimpleAction::new("about", None);
@@ -822,7 +872,11 @@ impl WeatherWindow {
         // current page stays up until the new data is in hand.
         let st_h = self.clone();
         glib::timeout_add_local(std::time::Duration::from_secs(10 * 60), move || {
-            if !st_h.window.is_mapped() {
+            // A hidden window fetches only when the user has asked to be
+            // told about rain: a notification needs data fresher than the
+            // last time the window happened to be open. Nobody asked for
+            // background traffic they did not.
+            if !st_h.window.is_mapped() && !st_h.config.borrow().notify_enabled {
                 return glib::ControlFlow::Continue;
             }
             if let Some(id) = st_h.current_id() {
@@ -1284,6 +1338,52 @@ impl WeatherWindow {
         }
     }
 
+    /// Say the promise out loud when nobody is looking: the banner
+    /// already says it to whoever has the window in hand, so a
+    /// notification on top of it would be an echo. Each promise is said
+    /// once per run; `notify_plan` decides which promises count and
+    /// `notified` remembers what was said. Being a window rather than a
+    /// daemon, the app can only speak while it runs — the menu's own
+    /// switch says as much.
+    fn maybe_notify(self: &Rc<Self>, id: &str, name: &str, fc: &Forecast) {
+        if !self.config.borrow().notify_enabled || self.window.is_active() {
+            return;
+        }
+        if self.current_id().as_deref() != Some(id) {
+            return; // only the city on screen asked to be heard
+        }
+        if !self
+            .fetched
+            .borrow()
+            .get(id)
+            .is_some_and(|t| t.elapsed() < Self::NAV_STALE)
+        {
+            return; // old data is kept off the screen and out of the mouth
+        }
+        let (alert, _) = forecast_alert(fc, self.hourly_start_index(fc));
+        let Some(a) = alert else { return };
+        let Some((key, summary, body)) = notify_plan(
+            &a,
+            name,
+            api::city_minutes(fc.utc_offset_seconds),
+            &fc.current.time,
+        ) else {
+            return;
+        };
+        let mut seen = self.notified.borrow_mut();
+        if seen.contains(&key) {
+            return; // said once, said enough
+        }
+        if seen.len() > 200 {
+            seen.clear(); // a very long-running afternoon
+        }
+        seen.insert(key.clone());
+        drop(seen);
+        if let Some(app) = self.window.application() {
+            crate::notify::send(&app, &key, &summary, &body);
+        }
+    }
+
     fn refresh_current(self: &Rc<Self>) {
         if let Some(id) = self.current_id() {
             self.refresh_location(&id);
@@ -1604,124 +1704,8 @@ impl WeatherWindow {
         // ----- Precipitation forecast banner (15-minute series) -----
         // Reads like "Rain starting in 45 min", "Snow around 16:30",
         // "Rain ending in 20 min" and appends "snow above 400 m" when wintry.
+        let (alert, notes) = forecast_alert(fc, start);
         {
-            let mt = &fc.minutely_15.time;
-            let mp = &fc.minutely_15.precipitation;
-            let mc = &fc.minutely_15.weather_code;
-            let mut alert: Option<Alert> = None;
-            let mut notes: Vec<String> = Vec::new();
-            if mt.len() >= 2 && mp.len() == mt.len() {
-                // Align to the first slot at or after "now" (the series is
-                // requested with past_minutes_15=0 but be defensive).
-                let base = fc
-                    .current
-                    .time
-                    .get(0..16)
-                    .and_then(|now| mt.iter().position(|t| t.as_str() >= now))
-                    .unwrap_or(0);
-                let mins_at = |i: usize| -> Option<i64> {
-                    Some(api::iso_minutes(mt.get(i)?)? - api::iso_minutes(mt.get(base)?)?)
-                };
-                let kind = |c: u16| -> &'static str {
-                    if c >= 95 {
-                        // 95, 96, 99: thunder, with or without hail
-                        "Thunderstorm"
-                    } else if c >= 71 {
-                        "Snow"
-                    } else if (51..=67).contains(&c) {
-                        "Rain"
-                    } else {
-                        "Precipitation"
-                    }
-                };
-                // Is water falling in the minute we are standing in? The
-                // rows disagree often enough that the banner asks them in
-                // order rather than trusting one: real water in this minute
-                // and it may promise an end, every row dry and it may
-                // promise a start, and when the sky's own word says rain
-                // while the amounts read dry it says nothing at all — the
-                // header is already wearing that word. Getting this wrong is
-                // what once printed "Rain starting in 40 min" over an
-                // afternoon that was already raining.
-                let now = now_falling(
-                    current.precipitation,
-                    current.weather_code,
-                    mp.get(base).copied().unwrap_or(0.0),
-                );
-                let horizon = (base + 17).min(mp.len()); // ~4 h ahead
-                // The banner wears the condition's own icon, night or day,
-                // so it says rain or snow before you read a word of it.
-                let day = current.is_day == 1;
-                let due = |i: usize,
-                           k: &'static str,
-                           phase: AlertPhase,
-                           text: String,
-                           code: u16| Alert {
-                    kind: k,
-                    phase,
-                    target: mt.get(i).cloned(),
-                    text,
-                    icon: api::icon_resource(code, day),
-                };
-                match now {
-                    Now::Stopping => {
-                        if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] < 0.05) {
-                            if let Some(m) = mins_at(i) {
-                                if m <= 120 {
-                                    let k = kind(current.weather_code);
-                                    // What is ending is what is falling now,
-                                    // so the banner wears today's sky, not
-                                    // the dry slot that ends it.
-                                    alert = Some(due(
-                                        i,
-                                        k,
-                                        AlertPhase::Ending,
-                                        format!("{} ending in {}", k, in_text(m)),
-                                        current.weather_code,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    Now::Dry => {
-                        if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] >= 0.1) {
-                            let code = *mc.get(i).unwrap_or(&61);
-                            let k = kind(code);
-                            match mins_at(i) {
-                                // Two hours or less: a countdown. Further: a
-                                // whole hour's forecast, which the banner
-                                // still keeps the date of — and sharpens as
-                                // it gets closer.
-                                Some(m) if m <= 120 => alert = Some(due(
-                                    i,
-                                    k,
-                                    AlertPhase::Starting,
-                                    format!("{} starting in {}", k, in_text(m)),
-                                    code,
-                                )),
-                                Some(_) => alert = Some(due(
-                                    i,
-                                    k,
-                                    AlertPhase::Around,
-                                    format!("{} around {}", k, api::fmt_clock(&mt[i])),
-                                    code,
-                                )),
-                                None => {}
-                            }
-                        }
-                    }
-                    Now::Undecided => {}
-                }
-            }
-            let wintry = matches!(current.weather_code, 71..=77 | 85 | 86)
-                || (current.precipitation >= 0.05 && current.temperature_2m <= 1.0);
-            if wintry {
-                if let Some(h) = fc.hourly.freezing_level_height.get(start).and_then(|v| *v) {
-                    if (100.0..3000.0).contains(&h) {
-                        notes.push(format!("snow above {} m", (h / 50.0).round() * 50.0));
-                    }
-                }
-            }
             match (&alert, notes.is_empty()) {
                 (Some(a), _) => inner.append(&alert_banner(
                     a,
@@ -1743,6 +1727,10 @@ impl WeatherWindow {
                 }
                 (None, true) => {}
             }
+            // The same promise, voiced when nobody is looking. The name
+            // comes straight off the page: this runs under the pages
+            // borrow, so maybe_notify must not reach for the map itself.
+            self.maybe_notify(&page.location.id, &page.location.name, fc);
         }
 
         // ----- the forecast card: strip and ten days under one label -----
@@ -3313,8 +3301,166 @@ fn sun_event_cell(time: &str, kind: &str) -> gtk::Box {
 // The alert banner: the one promise the app makes about the future
 // ---------------------------------------------------------------------------
 
+/// The banner's mind, as data: reads the 15-minute series around now and
+/// says what is coming and when — "Rain starting in 45 min", "Snow around
+/// 16:30", "Rain ending in 20 min" — plus any note the sky adds ("snow
+/// above 400 m"). The banner renders it; the notifier reads the very same
+/// verdict, so a promise kept on screen is the promise heard elsewhere.
+fn forecast_alert(fc: &Forecast, start: usize) -> (Option<Alert>, Vec<String>) {
+    let current = &fc.current;
+    let mt = &fc.minutely_15.time;
+    let mp = &fc.minutely_15.precipitation;
+    let mc = &fc.minutely_15.weather_code;
+    let mut alert: Option<Alert> = None;
+    let mut notes: Vec<String> = Vec::new();
+    if mt.len() >= 2 && mp.len() == mt.len() {
+        // Align to the first slot at or after "now" (the series is
+        // requested with past_minutes_15=0 but be defensive).
+        let base = fc
+            .current
+            .time
+            .get(0..16)
+            .and_then(|now| mt.iter().position(|t| t.as_str() >= now))
+            .unwrap_or(0);
+        let mins_at = |i: usize| -> Option<i64> {
+            Some(api::iso_minutes(mt.get(i)?)? - api::iso_minutes(mt.get(base)?)?)
+        };
+        let kind = |c: u16| -> &'static str {
+            if c >= 95 {
+                // 95, 96, 99: thunder, with or without hail
+                "Thunderstorm"
+            } else if c >= 71 {
+                "Snow"
+            } else if (51..=67).contains(&c) {
+                "Rain"
+            } else {
+                "Precipitation"
+            }
+        };
+        // Is water falling in the minute we are standing in? The
+        // rows disagree often enough that the banner asks them in
+        // order rather than trusting one: real water in this minute
+        // and it may promise an end, every row dry and it may
+        // promise a start, and when the sky's own word says rain
+        // while the amounts read dry it says nothing at all — the
+        // header is already wearing that word. Getting this wrong is
+        // what once printed "Rain starting in 40 min" over an
+        // afternoon that was already raining.
+        let now = now_falling(
+            current.precipitation,
+            current.weather_code,
+            mp.get(base).copied().unwrap_or(0.0),
+        );
+        let horizon = (base + 17).min(mp.len()); // ~4 h ahead
+        // The banner wears the condition's own icon, night or day,
+        // so it says rain or snow before you read a word of it.
+        let day = current.is_day == 1;
+        let due = |i: usize,
+                   k: &'static str,
+                   phase: AlertPhase,
+                   text: String,
+                   code: u16| Alert {
+            kind: k,
+            phase,
+            target: mt.get(i).cloned(),
+            text,
+            icon: api::icon_resource(code, day),
+        };
+        match now {
+            Now::Stopping => {
+                if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] < 0.05) {
+                    if let Some(m) = mins_at(i) {
+                        if m <= 120 {
+                            let k = kind(current.weather_code);
+                            // What is ending is what is falling now,
+                            // so the banner wears today's sky, not
+                            // the dry slot that ends it.
+                            alert = Some(due(
+                                i,
+                                k,
+                                AlertPhase::Ending,
+                                format!("{} ending in {}", k, in_text(m)),
+                                current.weather_code,
+                            ));
+                        }
+                    }
+                }
+            }
+            Now::Dry => {
+                if let Some(i) = ((base + 1)..horizon).find(|&i| mp[i] >= 0.1) {
+                    let code = *mc.get(i).unwrap_or(&61);
+                    let k = kind(code);
+                    match mins_at(i) {
+                        // Two hours or less: a countdown. Further: a
+                        // whole hour's forecast, which the banner
+                        // still keeps the date of — and sharpens as
+                        // it gets closer.
+                        Some(m) if m <= 120 => alert = Some(due(
+                            i,
+                            k,
+                            AlertPhase::Starting,
+                            format!("{} starting in {}", k, in_text(m)),
+                            code,
+                        )),
+                        Some(_) => alert = Some(due(
+                            i,
+                            k,
+                            AlertPhase::Around,
+                            format!("{} around {}", k, api::fmt_clock(&mt[i])),
+                            code,
+                        )),
+                        None => {}
+                    }
+                }
+            }
+            Now::Undecided => {}
+        }
+    }
+    let wintry = matches!(current.weather_code, 71..=77 | 85 | 86)
+        || (current.precipitation >= 0.05 && current.temperature_2m <= 1.0);
+    if wintry {
+        if let Some(h) = fc.hourly.freezing_level_height.get(start).and_then(|v| *v) {
+            if (100.0..3000.0).contains(&h) {
+                notes.push(format!("snow above {} m", (h / 50.0).round() * 50.0));
+            }
+        }
+    }
+    (alert, notes)
+}
+
+/// Whether it is worth speaking up, and what to say: (dedup key, summary,
+/// body). The caller only asks when nobody is looking at the window — the
+/// banner is the notification for whoever is. A `Note` is a fact rather
+/// than a promise and never earns a ping; anything more than three hours
+/// off is still a rumour about the afternoon, and a minute the day
+/// already had is not news (with the banner's own eight minutes of grace,
+/// since the series is quarter-hours wide and may run a little late).
+fn notify_plan(a: &Alert, city: &str, now_min: i64, said_at: &str) -> Option<(String, String, String)> {
+    if a.phase == AlertPhase::Note {
+        return None;
+    }
+    let target = api::iso_minutes(a.target.as_deref()?)?;
+    let mins = target - now_min;
+    let alive = match a.phase {
+        AlertPhase::Ending => mins > 0 && mins <= 180,
+        _ => mins >= -8 && mins <= 180,
+    };
+    if !alive {
+        return None;
+    }
+    let ph = match a.phase {
+        AlertPhase::Starting => "start",
+        AlertPhase::Ending => "end",
+        AlertPhase::Around => "around",
+        AlertPhase::Note => "note",
+    };
+    let key = format!("{city}|{ph}|{}", a.target.as_deref().unwrap_or(""));
+    let body = format!("{city}  ·  forecast at {}", api::fmt_clock(said_at));
+    Some((key, a.text.clone(), body))
+}
+
 /// What the banner is waiting for.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AlertPhase {
     /// dry now, wet at the minute it counts to
     Starting,
@@ -4922,8 +5068,9 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
 #[cfg(test)]
 mod tests {
     use super::{
-        alert_banner, alert_meta, alert_text, days_to_full, j2000_days, moon_geometry_at,
-        now_falling, paint_moon_disc, phase_at, phase_name, shade_night_side, slide_at,
+        alert_banner, alert_meta, alert_text, days_to_full, forecast_alert, j2000_days,
+        moon_geometry_at, now_falling, notify_plan, paint_moon_disc, phase_at, phase_name,
+        shade_night_side, slide_at,
         slide_strip, slide_target, stale_text, strip_arrow, sync_arrows, Alert, AlertPhase,
         Now, Slide,
     };
@@ -5491,6 +5638,118 @@ mod tests {
         assert!(page.stale.get_visible());
         page.set_stale(None);
         assert!(!page.stale.get_visible(), "a success takes the pill off");
+    }
+
+    /// A forecast built for the banner to read: `slots` are 15-minute
+    /// (mm, code) pairs starting at 15:00 city time.
+    fn minutely_forecast(
+        slots: &[(f64, u16)],
+        now_mm: f64,
+        now_code: u16,
+    ) -> crate::api::Forecast {
+        use crate::api::{Current, Daily, Hourly, Minutely15};
+        crate::api::Forecast {
+            current: Current {
+                time: "2026-11-29T15:00".into(),
+                temperature_2m: 7.0,
+                relative_humidity_2m: 70.0,
+                apparent_temperature: 4.0,
+                is_day: 1,
+                weather_code: now_code,
+                cloud_cover: 40.0,
+                pressure_msl: 1013.0,
+                wind_speed_10m: 10.0,
+                wind_direction_10m: 200.0,
+                wind_gusts_10m: None,
+                dew_point_2m: 2.0,
+                precipitation: now_mm,
+            },
+            hourly: Hourly::default(),
+            daily: Daily::default(),
+            minutely_15: Minutely15 {
+                time: slots
+                    .iter()
+                    .enumerate()
+                    .map(|(k, _)| format!("2026-11-29T15:{:02}", 15 * k))
+                    .collect(),
+                precipitation: slots.iter().map(|(m, _)| *m).collect(),
+                weather_code: slots.iter().map(|(_, c)| *c).collect(),
+            },
+            utc_offset_seconds: 3600,
+            aqi: None,
+            yesterday_max: None,
+        }
+    }
+
+    /// The banner's mind as pure data: dry ahead is silence, wet ahead is
+    /// a promise with a minute in it, wet now is a promise about the end.
+    #[test]
+    fn the_alert_promises_and_silences() {
+        let (a, notes) = forecast_alert(
+            &minutely_forecast(&[(0.0, 0), (0.0, 0), (0.3, 61), (0.3, 61)], 0.0, 0),
+            0,
+        );
+        let a = a.expect("a wet quarter-hour coming is a promise");
+        assert_eq!(a.kind, "Rain");
+        assert_eq!(a.phase, AlertPhase::Starting);
+        assert!(a.text.contains("starting in 30 min"), "{}", a.text);
+        assert!(notes.is_empty());
+
+        let (a, _) = forecast_alert(
+            &minutely_forecast(&[(0.5, 61), (0.5, 61), (0.0, 0), (0.0, 0)], 0.5, 61),
+            0,
+        );
+        let a = a.expect("water falling now with dry ahead may promise an end");
+        assert_eq!(a.phase, AlertPhase::Ending);
+        assert!(a.text.contains("ending in 30 min"), "{}", a.text);
+
+        let (a, notes) = forecast_alert(&minutely_forecast(&[(0.0, 0), (0.0, 0), (0.0, 0)], 0.0, 0), 0);
+        assert!(a.is_none() && notes.is_empty(), "a dry afternoon says nothing");
+
+        // and thunder is named for what it is
+        let (a, _) = forecast_alert(&minutely_forecast(&[(0.0, 0), (0.6, 95)], 0.0, 0), 0);
+        assert_eq!(a.expect("thunder coming").kind, "Thunderstorm");
+    }
+
+    /// The notifier speaks for promises worth leaving the house for, says
+    /// each one once, and stays silent for facts, rumours and spent
+    /// minutes.
+    #[test]
+    fn the_notifier_only_speaks_for_a_promise_worth_keeping() {
+        let now = crate::api::iso_minutes("2026-11-29T15:00").unwrap();
+        let say = |phase, target: Option<&str>| {
+            let a = Alert {
+                kind: "Rain",
+                phase,
+                target: target.map(String::from),
+                text: "Rain starting in 30 min".into(),
+                icon: String::new(),
+            };
+            notify_plan(&a, "Geneva", now, "2026-11-29T15:00")
+        };
+        let (key, summary, body) =
+            say(AlertPhase::Starting, Some("2026-11-29T15:30")).expect("30 min out is worth a ping");
+        assert_eq!(summary, "Rain starting in 30 min");
+        assert!(body.contains("Geneva"), "{body}");
+        assert!(body.contains("3:00 PM"), "{body}");
+        // the same promise from two refreshes is the same key
+        assert_eq!(
+            key,
+            say(AlertPhase::Starting, Some("2026-11-29T15:30")).unwrap().0
+        );
+        // a start and an end of the same minute are different news
+        assert_ne!(
+            key,
+            say(AlertPhase::Ending, Some("2026-11-29T15:30")).unwrap().0
+        );
+        // sharpened rumours still count; far-off hours do not
+        assert!(say(AlertPhase::Around, Some("2026-11-29T16:30")).is_some(), "90 min out: speak");
+        assert!(say(AlertPhase::Around, Some("2026-11-29T18:45")).is_none(), "3h45 off: a rumour");
+        // facts, spent minutes and minuteless promises are silence
+        assert!(say(AlertPhase::Note, Some("2026-11-29T15:30")).is_none(), "a fact is not a promise");
+        assert!(say(AlertPhase::Starting, Some("2026-11-29T11:00")).is_none(), "the day already had it");
+        assert!(say(AlertPhase::Ending, Some("2026-11-29T14:30")).is_none(), "already clearing is not news");
+        assert!(say(AlertPhase::Starting, None).is_none(), "a promise without a minute");
     }
 }
 

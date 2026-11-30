@@ -16,6 +16,11 @@ pub struct Config {
     /// next start opens where you left off instead of always at the first.
     #[serde(default)]
     pub last_location: Option<String>,
+    /// Whether the app may speak up about incoming rain while its window
+    /// is out of the way. A window, not a daemon: it can only say it
+    /// while it runs. Default: yes.
+    #[serde(default = "yes")]
+    pub notify_enabled: bool,
 }
 
 impl Default for Config {
@@ -25,12 +30,17 @@ impl Default for Config {
             locations: Vec::new(),
             geo_declined: false,
             last_location: None,
+            notify_enabled: true,
         }
     }
 }
 
 fn default_unit() -> String {
     "celsius".into()
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Config {

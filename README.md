@@ -42,6 +42,18 @@ range bars, and a grid of glassy detail cards.
   permanent fixture — it carries a refresh button rather than a trash one —
   while saved cities can be removed. The app reopens on whatever city you
   were last looking at.
+- **Rain alerts** — when the 15-minute nowcast promises something is
+  coming, a banner on the page says so ("Rain starting in 45 min", "Snow
+  around 16:30", "Rain ending in 20 min"), wearing the condition's own
+  icon and the minute the forecast was read. When the window is out of
+  the way and a promise is close enough to leave the house for, the same
+  words arrive as a desktop notification — switchable off in the menu;
+  being a window rather than a daemon, the app only speaks while it runs.
+- **Resilient by design** — every city's last good forecast is cached on
+  disk, so a bad connection opens the app on the truth from an hour ago,
+  honestly labelled ("Couldn't update · forecast at 3:12 PM"), instead of
+  a blank screen; failing fetches retry the hiccups quietly before giving
+  up.
 - **°C / °F** toggle, persisted together with your saved locations.
 
 ## Data

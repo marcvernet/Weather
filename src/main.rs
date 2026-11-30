@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod fx;
 mod map;
+mod notify;
 mod window;
 
 use adw::prelude::*;
