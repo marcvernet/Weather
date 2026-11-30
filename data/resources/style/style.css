@@ -80,11 +80,10 @@ window.weather-window > * {
   color: rgba(255, 255, 255, 0.72);
   font-weight: 500;
 }
-.section-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: rgba(255, 255, 255, 0.86);
-  letter-spacing: 0.2px;
+.forecast-split {
+  min-height: 1px;
+  margin-top: 2px;
+  background-color: rgba(255, 255, 255, 0.12);
 }
 
 /* ---------- Cards (glass tiles) ---------- */
@@ -246,11 +245,11 @@ toolbarview.detail-view button {
   color: rgba(255, 255, 255, 0.75);
   -gtk-icon-shadow: none;
 }
-.hourly-toggle:first-child {
+.hourly-toggle button:first-child {
   border-top-left-radius: 999px;
   border-bottom-left-radius: 999px;
 }
-.hourly-toggle:last-child {
+.hourly-toggle button:last-child {
   border-top-right-radius: 999px;
   border-bottom-right-radius: 999px;
 }

@@ -1629,13 +1629,26 @@ impl WeatherWindow {
             }
         }
 
-        // ----- hourly strip with Conditions / Precipitation / Wind toggle -----
-        let strip_head = gtk::Box::builder()
+        // ----- the forecast card: strip and ten days under one label -----
+        // One card holds both halves, the toggle that drives them sits in
+        // its title line, and the title is simply the data on show:
+        // Conditions, Precipitation or Wind.
+        let head = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
+            .spacing(7)
             .build();
-        let hourly_title = self.section_label("Hourly Forecast");
-        hourly_title.set_hexpand(true);
-        strip_head.append(&hourly_title);
+        let card_glyph =
+            gtk::Image::from_resource("/com/github/marcvernet/Weather/icons/pick-conditions.svg");
+        card_glyph.set_pixel_size(14);
+        card_glyph.set_opacity(0.82);
+        head.append(&card_glyph);
+        let card_title = gtk::Label::builder()
+            .label("Conditions")
+            .css_classes(["card-title"])
+            .xalign(0.0)
+            .hexpand(true)
+            .build();
+        head.append(&card_title);
         let toggle_group = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .css_classes(["linked", "hourly-toggle"])
@@ -1666,8 +1679,7 @@ impl WeatherWindow {
         toggle_group.append(&btn_conditions);
         toggle_group.append(&btn_precip);
         toggle_group.append(&btn_wind);
-        strip_head.append(&toggle_group);
-        inner.append(&strip_head);
+        head.append(&toggle_group);
 
         let hourly_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Automatic)
@@ -1710,11 +1722,28 @@ impl WeatherWindow {
             .visible(false)
             .build();
         let note_for_rebuild = precip_note.clone();
+        let title_for_rebuild = card_title.clone();
+        let glyph_for_rebuild = card_glyph.clone();
         let rebuild: Rc<dyn Fn()> = Rc::new(move || {
             while let Some(c) = box_for_rebuild.first_child() {
                 box_for_rebuild.remove(&c);
             }
             let mode = *mode_cell.borrow();
+            // The card is called what it is showing — the label, the glyph
+            // and the strip all say the same thing at the same time.
+            let (word, res) = match mode {
+                HourlyMode::Conditions => (
+                    "Conditions",
+                    "/com/github/marcvernet/Weather/icons/pick-conditions.svg",
+                ),
+                HourlyMode::Precipitation => (
+                    "Precipitation",
+                    "/com/github/marcvernet/Weather/icons/pick-precipitation.svg",
+                ),
+                HourlyMode::Wind => ("Wind", "/com/github/marcvernet/Weather/icons/pick-wind.svg"),
+            };
+            title_for_rebuild.set_text(word);
+            glyph_for_rebuild.set_resource(Some(res));
             let count = times.len().min(start + 24);
             for i in start..count {
                 let is_now = i == start;
@@ -1869,15 +1898,21 @@ impl WeatherWindow {
         // No margins of its own: `inner` already keeps the page column at a
         // uniform inset, and cards that add their own drift out of line
         // with the labels above them and the detail cards below.
-        let hourly_card = glass_box(&["weather-card"], 0);
-        hourly_card.set_hexpand(true);
-        hourly_card.append(&hourly_scroll);
-        hourly_card.append(&precip_note);
-        inner.append(&hourly_card);
-
-        // ----- 10-day forecast -----
-        inner.append(&self.section_label("10-Day Forecast"));
-        let daily_card = glass_box(&["weather-card"], 2);
+        let forecast_card = glass_box(&["weather-card"], 10);
+        forecast_card.set_hexpand(true);
+        forecast_card.append(&head);
+        forecast_card.append(&hourly_scroll);
+        forecast_card.append(&precip_note);
+        // The hours above, the ten days below, one card between them.
+        forecast_card.append(
+            &gtk::Separator::builder()
+                .css_classes(["forecast-split"])
+                .build(),
+        );
+        let daily_rows = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .build();
         let week_min =
             fc.daily.temperature_2m_min.iter().cloned().fold(f64::INFINITY, f64::min);
         let week_max =
@@ -1914,7 +1949,7 @@ impl WeatherWindow {
         let yesterday_max = fc.yesterday_max;
         let today_max = *maxs.first().unwrap_or(&0.0);
         let daily_mode_cell = self.hourly_mode.clone();
-        let card_for_daily = daily_card.clone();
+        let card_for_daily = daily_rows.clone();
         let daily_note = gtk::Label::builder()
             .label("Maximum wind speed, km/h")
             .css_classes(["card-secondary", "hourly-note"])
@@ -2160,8 +2195,9 @@ impl WeatherWindow {
         });
         *self.daily_rebuild.borrow_mut() = Some(Rc::clone(&daily_rebuild));
         daily_rebuild();
-        inner.append(&daily_card);
-        inner.append(&daily_note);
+        forecast_card.append(&daily_rows);
+        forecast_card.append(&daily_note);
+        inner.append(&forecast_card);
 
         // ----- detail cards -----
         let flow = gtk::FlowBox::builder()
@@ -2989,14 +3025,6 @@ impl WeatherWindow {
             .hexpand(true)
             .build();
         page.set_content(&clamp);
-    }
-
-    fn section_label(&self, text: &str) -> gtk::Label {
-        gtk::Label::builder()
-            .label(text)
-            .css_classes(["section-title"])
-            .xalign(0.0)
-            .build()
     }
 
     fn hourly_start_index(&self, fc: &Forecast) -> usize {
