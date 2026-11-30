@@ -68,7 +68,7 @@ where
     )
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Current {
     pub time: String,
     pub temperature_2m: f64,
@@ -90,7 +90,7 @@ pub struct Current {
     pub precipitation: f64,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Hourly {
     #[serde(default)]
     pub time: Vec<String>,
@@ -126,7 +126,7 @@ pub struct Hourly {
     pub dew_point_2m: Vec<f64>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Daily {
     #[serde(default)]
     pub time: Vec<String>,
@@ -168,7 +168,7 @@ pub struct Daily {
 
 /// 15-minute precipitation series (first hours) for the "rain starting in…"
 /// banner. Only exposed by the high-frequency blend models; may be empty.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Minutely15 {
     #[serde(default)]
     pub time: Vec<String>,
@@ -180,7 +180,7 @@ pub struct Minutely15 {
 
 /// European Air Quality Index snapshot from the air-quality endpoint.
 /// The API nests the live readings under `current`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Aqi {
     #[serde(default)]
     pub current: AqiCurrent,
@@ -189,7 +189,7 @@ pub struct Aqi {
 }
 
 /// The `current` object of the air-quality response.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AqiCurrent {
     #[serde(default)]
     pub european_aqi: Option<f64>,
@@ -204,7 +204,7 @@ pub struct AqiCurrent {
 }
 
 /// Hourly European AQI series for the detail chart.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AqiHourly {
     #[serde(default)]
     pub time: Vec<String>,
@@ -212,7 +212,7 @@ pub struct AqiHourly {
     pub european_aqi: Vec<Option<f64>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Forecast {
     pub current: Current,
     #[serde(default)]
@@ -458,6 +458,55 @@ pub(crate) fn agent() -> ureq::Agent {
         .build()
 }
 
+/// How long to wait before retry attempt number `attempt` (one-based), or
+/// `None` when it is time to let the error through: two quiet retries, at
+/// half a second and a second, then stop — a retry loop the user can feel
+/// is just a slower failure. A server that says `Retry-After` is obeyed
+/// (it knows about its queue in ways we cannot), but capped at twenty
+/// seconds: an app must never hang on a stranger's header.
+pub(crate) fn retry_wait(retry_after: Option<u64>, attempt: u32) -> Option<std::time::Duration> {
+    if attempt >= 3 {
+        return None;
+    }
+    Some(match retry_after {
+        Some(s) => std::time::Duration::from_secs(s.min(20)),
+        None => std::time::Duration::from_millis(500u64 << (attempt - 1)),
+    })
+}
+
+/// `GET` a JSON body, retrying the failures worth retrying: the transport
+/// ones (a train's wifi comes back) and the server's own 429s and 5xx.
+/// Every other status is an answer, not a hiccup — hammering a 404 is
+/// hooliganism. This runs on the fetch thread, so the sleeping is free.
+fn get_json<T: serde::de::DeserializeOwned>(agent: &ureq::Agent, url: &str) -> ApiResult<T> {
+    let mut attempt = 1u32;
+    loop {
+        match agent.get(url).call() {
+            Ok(r) => return Ok(r.into_json::<T>()?),
+            Err(e) => {
+                let wait = match &e {
+                    ureq::Error::Status(code, resp) => match *code {
+                        429 | 500..=599 => retry_wait(
+                            resp.header("Retry-After")
+                                .and_then(|v| v.trim().parse::<u64>().ok()),
+                            attempt,
+                        ),
+                        _ => None,
+                    },
+                    ureq::Error::Transport(_) => retry_wait(None, attempt),
+                };
+                match wait {
+                    Some(w) => {
+                        std::thread::sleep(w);
+                        attempt += 1;
+                    }
+                    None => return Err(e.into()),
+                }
+            }
+        }
+    }
+}
+
 pub fn fetch_forecast(lat: f64, lon: f64, unit: &str) -> ApiResult<Forecast> {
     let temp_unit = if unit == "fahrenheit" { "fahrenheit" } else { "celsius" };
     let wind_unit = if unit == "fahrenheit" { "mph" } else { "kmh" };
@@ -469,7 +518,7 @@ pub fn fetch_forecast(lat: f64, lon: f64, unit: &str) -> ApiResult<Forecast> {
          &minutely_15=precipitation,weather_code&forecast_minutely_15=20&past_minutely_15=0\
          &timezone=auto&forecast_days=16&forecast_hours=25&past_days=1&temperature_unit={temp_unit}&wind_speed_unit={wind_unit}&visibility_unit=m&precipitation_unit=mm"
     );
-    let mut fc = agent().get(&url).call()?.into_json::<Forecast>()?;
+    let mut fc = get_json::<Forecast>(&agent(), &url)?;
 
     // past_days=1 prepends yesterday to every daily array; capture the
     // comparison value, then trim all daily series back so index 0 is today.
@@ -524,6 +573,60 @@ fn trim_daily_front(d: &mut Daily, n: usize) {
         daylight_duration,
         precipitation_hours,
     );
+}
+
+// ---------------------------------------------------------------------------
+// The disk cache: yesterday's truth beats no truth
+// ---------------------------------------------------------------------------
+
+/// A forecast with the minute it was read, so a cold start can tell the
+/// reader how old the sky on screen actually is.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    saved_at: i64,
+    forecast: Forecast,
+}
+
+fn cache_dir() -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("WEATHER_TEST_CACHE_DIR") {
+        return std::path::PathBuf::from(d);
+    }
+    glib::user_cache_dir().join("com.github.marcvernet.Weather")
+}
+
+/// One cache file per city *and unit*: fahrenheit numbers are no good to a
+/// celsius screen. Coordinates round to about a hundred metres, so a city
+/// nudged a few pixels by geocoding still finds its own file.
+pub fn cache_key(lat: f64, lon: f64, unit: &str) -> String {
+    format!(
+        "{:.3},{:.3}.{}",
+        lat,
+        lon,
+        if unit == "fahrenheit" { "f" } else { "c" }
+    )
+}
+
+/// Write today's forecast to the disk before the screen: the next bad
+/// connection starts from here. Best-effort in both directions — a weather
+/// app must never fail *because* its cache failed.
+pub fn save_forecast(key: &str, fc: &Forecast) {
+    let dir = cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let saved_at = chrono::Utc::now().timestamp();
+    if let Ok(json) = serde_json::to_string(&Saved { saved_at, forecast: fc.clone() }) {
+        let _ = std::fs::write(dir.join(format!("{key}.json")), json);
+    }
+}
+
+/// The last good forecast for a key, with the instant it was fetched.
+/// Unreadable, unparseable and empty files are absence, not failure.
+pub fn load_forecast(key: &str) -> Option<(i64, Forecast)> {
+    let raw = std::fs::read_to_string(cache_dir().join(format!("{key}.json"))).ok()?;
+    let sv: Saved = serde_json::from_str(&raw).ok()?;
+    if sv.forecast.current.time.is_empty() {
+        return None; // not a forecast at all; refuse to render it
+    }
+    Some((sv.saved_at, sv.forecast))
 }
 
 pub fn search_places(query: &str) -> ApiResult<Vec<PlaceResult>> {
@@ -831,6 +934,80 @@ mod tests {
             theme, Theme::ClearDay,
             "a lone high chance over a clear sky is not rain"
         );
+    }
+
+    /// The retry schedule: two quiet tries, then the error surfaces; a
+    /// server's own advice is obeyed but never to excess.
+    #[test]
+    fn the_retry_backs_off_then_gives_up() {
+        assert_eq!(retry_wait(None, 1).map(|d| d.as_millis()), Some(500));
+        assert_eq!(retry_wait(None, 2).map(|d| d.as_millis()), Some(1000));
+        assert_eq!(
+            retry_wait(None, 3),
+            None,
+            "a retry the user can feel is just a slower failure"
+        );
+        assert_eq!(retry_wait(Some(7), 1).map(|d| d.as_secs()), Some(7));
+        assert_eq!(
+            retry_wait(Some(600), 2).map(|d| d.as_secs()),
+            Some(20),
+            "Retry-After is obeyed, not worshipped"
+        );
+    }
+
+    fn sample_forecast() -> Forecast {
+        Forecast {
+            current: Current {
+                time: "2026-11-29T15:00".into(),
+                temperature_2m: 7.5,
+                relative_humidity_2m: 80.0,
+                apparent_temperature: 5.0,
+                is_day: 1,
+                weather_code: 61,
+                cloud_cover: 90.0,
+                pressure_msl: 1012.0,
+                wind_speed_10m: 12.0,
+                wind_direction_10m: 240.0,
+                wind_gusts_10m: None,
+                dew_point_2m: 4.0,
+                precipitation: 0.1,
+            },
+            hourly: Hourly::default(),
+            daily: Daily::default(),
+            minutely_15: Minutely15::default(),
+            utc_offset_seconds: 3600,
+            aqi: None,
+            yesterday_max: None,
+        }
+    }
+
+    /// The disk remembers a good forecast across the process boundary,
+    /// keeps celsius and fahrenheit apart, and treats a corrupt file as
+    /// simply never having been written.
+    #[test]
+    fn the_disk_cache_remembers_and_forgets() {
+        std::env::set_var("WEATHER_TEST_CACHE_DIR", "/tmp/opencode/weather-cache-test");
+        let _ = std::fs::remove_dir_all("/tmp/opencode/weather-cache-test");
+        let key = cache_key(46.2044, 6.1432, "celsius");
+        assert!(load_forecast(&key).is_none(), "nothing written yet");
+
+        save_forecast(&key, &sample_forecast());
+        let (at, got) = load_forecast(&key).expect("round trip");
+        assert!(at > 0, "the minute it was read is kept");
+        assert_eq!(got.current.temperature_2m, 7.5);
+        assert_eq!(got.current.time, "2026-11-29T15:00");
+
+        // another unit is another file — old fahrenheit never paints a
+        // celsius screen
+        assert!(load_forecast(&cache_key(46.2044, 6.1432, "fahrenheit")).is_none());
+
+        // and a corrupt file is absence, not failure
+        std::fs::write(
+            "/tmp/opencode/weather-cache-test/9.999,9.999.c.json",
+            "{not json at all",
+        )
+        .unwrap();
+        assert!(load_forecast("9.999,9.999.c").is_none());
     }
 }
 

@@ -222,6 +222,10 @@ pub struct WeatherPage {
     pub root: gtk::Box,
     loading_box: gtk::Box,
     error_label: gtk::Label,
+    /// "Couldn't update · forecast at 3:12 PM": what the page wears when
+    /// the screen is showing the last good sky rather than today's.
+    stale: gtk::Box,
+    stale_label: gtk::Label,
     scrolled: gtk::ScrolledWindow,
 }
 
@@ -253,6 +257,27 @@ impl WeatherPage {
             .build();
         error_label.set_visible(false);
 
+        // The pill that admits the screen is wearing yesterday's sky. A
+        // strip at the top of the page, not a page of its own: old data
+        // is worth far more than an empty one, as long as it is honest
+        // about its age.
+        let stale_label = gtk::Label::builder()
+            .css_classes(["alert-meta"])
+            .xalign(0.0)
+            .build();
+        let stale = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .css_classes(["stale-pill"])
+            .halign(gtk::Align::Start)
+            .build();
+        let warn = gtk::Image::from_icon_name("dialog-warning-symbolic");
+        warn.set_pixel_size(14);
+        warn.set_valign(gtk::Align::Center);
+        stale.append(&warn);
+        stale.append(&stale_label);
+        stale.set_visible(false);
+
         let scrolled = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vscrollbar_policy(gtk::PolicyType::Automatic)
@@ -272,6 +297,7 @@ impl WeatherPage {
         root.add_css_class("weather-page");
         root.append(&loading_box);
         root.append(&error_label);
+        root.append(&stale);
         root.append(&scrolled);
 
         Self {
@@ -279,6 +305,8 @@ impl WeatherPage {
             root,
             loading_box,
             error_label,
+            stale,
+            stale_label,
             scrolled,
         }
     }
@@ -286,13 +314,28 @@ impl WeatherPage {
     fn show_loading(&self) {
         self.loading_box.set_visible(true);
         self.error_label.set_visible(false);
+        self.stale.set_visible(false);
         self.scrolled.set_visible(false);
     }
 
     fn show_error(&self) {
         self.loading_box.set_visible(false);
         self.error_label.set_visible(true);
+        self.stale.set_visible(false);
         self.scrolled.set_visible(false);
+    }
+
+    /// Put the pill on — with what it should say — or take it off. The
+    /// whole promise in three lines: data stays on screen, and the screen
+    /// never lies about its age.
+    fn set_stale(&self, text: Option<&str>) {
+        match text {
+            Some(t) => {
+                self.stale_label.set_label(t);
+                self.stale.set_visible(true);
+            }
+            None => self.stale.set_visible(false),
+        }
     }
 
     fn show_content(&self) {
@@ -792,7 +835,7 @@ impl WeatherWindow {
                     .get(&id)
                     .is_some_and(|t| t.elapsed() >= Self::HOURLY_STALE);
                 if stale {
-                    st_h.load(&id, true);
+                    st_h.load(&id, true, false);
                 }
             }
             glib::ControlFlow::Continue
@@ -1113,25 +1156,35 @@ impl WeatherWindow {
                 .get(id)
                 .is_some_and(|t| t.elapsed() >= Self::NAV_STALE);
             if stale {
-                self.load(id, true);
+                self.load(id, true, false);
             }
             return;
         }
-        self.load(id, false);
+        self.load(id, false, true);
     }
 
     /// Fetch (re)load a city. `quiet` keeps the current content on screen —
     /// no spinner, no error page — for background refreshes; it only swaps
-    /// the page when better data actually arrives.
-    fn load(self: &Rc<Self>, id: &str, quiet: bool) {
+    /// the page when better data actually arrives. `serve_disk` lets the
+    /// last good forecast on disk go up immediately, under the pill, in
+    /// place of a spinner — the cold-start path, so a train with no signal
+    /// opens on the truth from an hour ago rather than on nothing. A
+    /// deliberate refresh passes false and earns its spinner honestly.
+    fn load(self: &Rc<Self>, id: &str, quiet: bool, serve_disk: bool) {
         let Some(page) = self.pages.borrow().get(id).cloned() else { return };
+        let unit = self.unit.borrow().clone();
+        let key = api::cache_key(page.location.latitude, page.location.longitude, &unit);
         if !quiet {
-            page.show_loading();
+            let served = serve_disk
+                && !self.cache.borrow().contains_key(id)
+                && self.serve_disk_copy(id, &key);
+            if !served {
+                page.show_loading();
+            }
         }
         self.loading.borrow_mut().insert(id.to_string());
         let my_gen = self.gen.get();
         let loc = page.location.clone();
-        let unit = self.unit.borrow().clone();
         let st = self.clone();
         let id2 = id.to_string();
         spawn_task(
@@ -1145,27 +1198,90 @@ impl WeatherWindow {
                 st.loading.borrow_mut().remove(&id2);
                 match res {
                     Ok(fc) => {
+                        // Today's truth goes to the disk before the screen:
+                        // the next bad connection starts from here.
+                        api::save_forecast(&key, &fc);
                         st.cache.borrow_mut().insert(id2.clone(), fc.clone());
                         st.fetched.borrow_mut().insert(id2.clone(), std::time::Instant::now());
                         // Populate whenever it lands — adjacent carousel pages
                         // are visible on wide windows and must not spin forever.
                         if let Some(page) = st.pages.borrow().get(&id2) {
+                            page.set_stale(None);
                             st.populate(page, &fc);
                         }
                     }
                     Err(e) => {
                         eprintln!("weather: fetch failed for {id2}: {e}");
-                        // A quiet refresh that fails leaves the still-usable
-                        // data on screen; only a cold load may show the error.
-                        if !quiet {
-                            if let Some(page) = st.pages.borrow().get(&id2) {
-                                page.show_error();
+                        // The screen keeps whatever it can. A failed load
+                        // serves the disk copy under the pill; a failed
+                        // background refresh leaves the live data up and
+                        // merely admits its age if it has one. The error
+                        // page is what is left when there is nothing to
+                        // keep at all.
+                        if st.pages.borrow().contains_key(&id2) {
+                            if !quiet {
+                                if !st.serve_disk_copy(&id2, &key) {
+                                    if let Some(page) = st.pages.borrow().get(&id2) {
+                                        page.show_error();
+                                    }
+                                }
+                            } else {
+                                st.mark_age(&id2);
                             }
                         }
                     }
                 }
             },
         );
+    }
+
+    /// Put the disk copy of a city's last good forecast on screen, pill
+    /// included. False when there is no usable one: a forecast from
+    /// before the working day is not a forecast.
+    fn serve_disk_copy(self: &Rc<Self>, id: &str, key: &str) -> bool {
+        let Some((at, fc)) = api::load_forecast(key) else {
+            return false;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(at);
+        let age_min = (now - at).max(0) / 60;
+        if age_min > 12 * 60 {
+            return false;
+        }
+        let Some(page) = self.pages.borrow().get(id).cloned() else {
+            return false;
+        };
+        self.cache.borrow_mut().insert(id.to_string(), fc.clone());
+        self.fetched.borrow_mut().insert(
+            id.to_string(),
+            std::time::Instant::now() - std::time::Duration::from_secs(age_min as u64 * 60),
+        );
+        self.populate(&page, &fc);
+        page.set_stale(Some(&stale_text(&fc.current.time, age_min)));
+        true
+    }
+
+    /// A background refresh failed. Data young enough to still be the
+    /// truth says nothing; data past the hour has earned the pill.
+    fn mark_age(self: &Rc<Self>, id: &str) {
+        let Some(age_min) = self
+            .fetched
+            .borrow()
+            .get(id)
+            .map(|t| t.elapsed().as_secs() as i64 / 60)
+        else {
+            return;
+        };
+        if age_min < Self::HOURLY_STALE.as_secs() as i64 / 60 {
+            return;
+        }
+        let page = self.pages.borrow().get(id).cloned();
+        let fc = self.cache.borrow().get(id).cloned();
+        if let (Some(page), Some(fc)) = (page, fc) {
+            page.set_stale(Some(&stale_text(&fc.current.time, age_min)));
+        }
     }
 
     fn refresh_current(self: &Rc<Self>) {
@@ -1182,7 +1298,7 @@ impl WeatherWindow {
         }
         self.cache.borrow_mut().remove(id);
         self.fetched.borrow_mut().remove(id);
-        self.load(id, false);
+        self.load(id, false, false);
     }
 
     fn reload_all(self: &Rc<Self>) {
@@ -1195,7 +1311,7 @@ impl WeatherWindow {
         self.fetched.borrow_mut().clear();
         self.loading.borrow_mut().clear();
         if let Some(id) = self.current_id() {
-            self.load(&id, false);
+            self.load(&id, false, false);
         }
     }
 
@@ -3284,6 +3400,24 @@ fn alert_text(a: &Alert, mins: i64) -> Option<String> {
     }
 }
 
+/// The pill's sentence: what the screen is showing when the network
+/// refused to say more. The minute the data was read, and how much older
+/// that has since become — the same honesty the banner holds its promises
+/// to, worn when the promises themselves are too old to make.
+fn stale_text(said_at: &str, age_min: i64) -> String {
+    let when = api::fmt_clock(said_at);
+    if age_min < 10 {
+        format!("Couldn't update · forecast at {when}")
+    } else if age_min < 60 {
+        format!("Couldn't update · forecast at {when} · {age_min} min old")
+    } else {
+        format!(
+            "Couldn't update · forecast at {when} · {} h old",
+            age_min / 60
+        )
+    }
+}
+
 /// The line under the promise: the minute the forecast was taken, how long
 /// ago that has since become, and any note that came with the alert.
 fn alert_meta(said_at: &str, offset: i64, notes: &[String]) -> String {
@@ -4790,7 +4924,8 @@ mod tests {
     use super::{
         alert_banner, alert_meta, alert_text, days_to_full, j2000_days, moon_geometry_at,
         now_falling, paint_moon_disc, phase_at, phase_name, shade_night_side, slide_at,
-        slide_strip, slide_target, strip_arrow, sync_arrows, Alert, AlertPhase, Now, Slide,
+        slide_strip, slide_target, stale_text, strip_arrow, sync_arrows, Alert, AlertPhase,
+        Now, Slide,
     };
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -5318,6 +5453,44 @@ mod tests {
         // and behind UTC still counts the other way
         let ny = j2000_days("2026-11-28T19:00", -5 * 3600);
         assert!((ny - j2000(2026, 11, 29, 0, 0)).abs() < 1e-9, "{ny}");
+    }
+
+    /// The pill admits the screen is wearing old weather and says exactly
+    /// how old — the same honesty the banner holds its promises to.
+    #[test]
+    fn the_pill_says_the_sky_is_old() {
+        let fresh = stale_text("2026-11-29T15:12", 3);
+        assert!(fresh.starts_with("Couldn't update"), "{fresh}");
+        assert!(fresh.contains("3:12 PM"), "{fresh}");
+        assert!(!fresh.contains("min old"), "fresh data is not shamed: {fresh}");
+        let old = stale_text("2026-11-29T15:12", 45);
+        assert!(old.contains("45 min old"), "{old}");
+        let stale = stale_text("2026-11-29T15:12", 145);
+        assert!(stale.contains("2 h old"), "{stale}");
+    }
+
+    /// A page can put the pill on and take it off; that is the whole
+    /// promise — data on screen, age in plain words.
+    #[test]
+    fn the_pill_shows_and_hides() {
+        if !gtk_up() {
+            return;
+        }
+        use gtk::prelude::WidgetExt;
+        let page = super::WeatherPage::new(crate::api::Location {
+            id: "pill-test".into(),
+            name: "Test".into(),
+            admin: None,
+            country: None,
+            latitude: 46.0,
+            longitude: 6.0,
+            is_home: false,
+        });
+        assert!(!page.stale.get_visible(), "a fresh page wears no pill");
+        page.set_stale(Some("Couldn't update"));
+        assert!(page.stale.get_visible());
+        page.set_stale(None);
+        assert!(!page.stale.get_visible(), "a success takes the pill off");
     }
 }
 
