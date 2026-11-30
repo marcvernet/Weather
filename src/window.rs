@@ -3376,8 +3376,9 @@ fn alert_banner(a: &Alert, said_at: &str, offset: i64, notes: &[String]) -> gtk:
     bar
 }
 
-/// One of the hour strip's two arrows: a chevron on dark glass, parked over
-/// the edge of the hours and faded in only while the pointer is over the card.
+/// One of the hour strip's two arrows: the condition card's own navy chevron
+/// on a white disc, parked over the edge of the hours and faded in only while
+/// the pointer is over the card.
 fn strip_arrow(res: &str, tip: &str) -> gtk::Button {
     let b = gtk::Button::builder()
         .css_classes(["strip-arrow"])
@@ -3385,7 +3386,7 @@ fn strip_arrow(res: &str, tip: &str) -> gtk::Button {
         .valign(gtk::Align::Center)
         .build();
     let img = gtk::Image::from_resource(res);
-    img.set_pixel_size(16);
+    img.set_pixel_size(18);
     b.set_child(Some(&img));
     b
 }

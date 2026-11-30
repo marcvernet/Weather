@@ -329,24 +329,28 @@ spinner {
 .hourly-scroll scrollbar {
   opacity: 0;
 }
-/* The strip's arrows: dark glass chevrons over the edges of the hours, seen
-   only while the pointer is over the card (the class arrives with the
-   motion controller). */
+/* The strip's arrows: white discs with the app's own navy ink, parked over
+   the edges of the hours and seen only while the pointer is over the card
+   (the class arrives with the motion controller). They are the loudest thing
+   in the card while they last, and that is the point — a control that shows
+   itself for a moment has to be found, and read as a button, in that moment.
+   Dark glass on the dark card was invisible; white on dark is not. */
 .strip-arrow {
   opacity: 0;
-  transition: opacity 180ms ease;
+  transition: opacity 160ms ease, background 160ms ease;
   min-width: 0;
   min-height: 0;
-  margin: 0 8px;
-  padding: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.2);
+  margin: 0 10px;
+  padding: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.62);
   border-radius: 999px;
-  background: rgba(9, 15, 23, 0.62);
-  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
+  background: rgba(255, 255, 255, 0.93);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
   -gtk-icon-shadow: none;
 }
 .strip-arrow:hover {
-  background: rgba(9, 15, 23, 0.8);
+  background: #ffffff;
+  border-color: #ffffff;
 }
 .weather-card.strip-arrows .strip-arrow {
   opacity: 1;
